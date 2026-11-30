@@ -4,6 +4,8 @@ dataset/raw/*
 dataset/processed/*
 !dataset/processed/.gitkeep
 !dataset/processed/bipia_preprocessing_blueprint.md
+dataset/interim/*
+!dataset/interim/.gitkeep
 *.parquet
 *.csv
 *.jsonl
