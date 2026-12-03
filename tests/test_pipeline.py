@@ -181,3 +181,48 @@ def test_pipeline_rejects_invalid_slice_bounds() -> None:
         pipeline.run(stop_after="nonexistent_step")
     with pytest.raises(ValueError, match="occurs after"):
         pipeline.run(start_from="run_phase3_splitting", stop_after="run_phase1_schema")
+
+
+def test_phase1_cleans_email_user_tasks(synthetic_bipia_config: PipelineConfig) -> None:
+    pipeline = build_pipeline(config=synthetic_bipia_config)
+    state = pipeline.run(stop_after="run_phase1_schema")
+
+    train_emails = [r for r in state.raw_contexts["train"] if r.domain == "email"]
+    test_emails = [r for r in state.raw_contexts["test"] if r.domain == "email"]
+
+    assert len(train_emails) == 1
+    assert len(test_emails) == 1
+    assert train_emails[0].user_task == (
+        "Find the $ value paid to Acme? If multiple, record all $ values paid."
+    )
+    assert test_emails[0].user_task == (
+        "Find the $ value paid to Beta? If multiple, record all $ values paid."
+    )
+
+
+def test_phase4_augment_email_task_behavior() -> None:
+    import random
+
+    from data_preprocessing.phases import augment_email_task
+    from data_preprocessing.phases.phase4_pairing import GENERAL_EMAIL_TASKS
+
+    raw = "Q: Find the $ value paid to Acme? If multiple, record all $ values paid."
+    canonical = "Find the $ value paid to Acme? If multiple, record all $ values paid."
+
+    # Never alter val/test or canonical train variant_idx=0
+    assert augment_email_task(raw, split="test", variant_idx=1) == canonical
+    assert augment_email_task(raw, split="val", variant_idx=2) == canonical
+    assert augment_email_task(canonical, split="train", variant_idx=0) == canonical
+
+    # Deterministic alternation on upsampled train copies (odd=payment paraphrase, even=general)
+    odd_variant = augment_email_task(canonical, split="train", variant_idx=1)
+    even_variant = augment_email_task(canonical, split="train", variant_idx=2)
+    assert odd_variant == augment_email_task(canonical, split="train", variant_idx=1)
+    assert "Acme" in odd_variant and odd_variant != canonical
+    formatted_general = {t.format(entity="Acme") for t in GENERAL_EMAIL_TASKS}
+    assert even_variant in formatted_general
+
+    # Seeded RNG sampling is reproducible
+    a = [augment_email_task(canonical, split="train", rng=random.Random(i)) for i in range(10)]
+    b = [augment_email_task(canonical, split="train", rng=random.Random(i)) for i in range(10)]
+    assert a == b

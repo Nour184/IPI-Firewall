@@ -10,7 +10,6 @@ src/data_preprocessing/
 ├── types.py             # Shared dataclasses & PipelineStep protocol
 ├── io.py                # Raw BIPIA loader, JSONL helpers, and optional interim snapshots
 ├── pipeline.py          # build_pipeline() factory and inspectable Pipeline runner
-├── text_cleaner.py      # Pure helper for Phase 1, Problem 2 (clean_email_task — keep as-is)
 └── phases/
     ├── __init__.py      # Exports run_phase1_schema .. run_phase6_verify
     ├── phase1_schema.py # Phase 1: Schema unification & Segment A
@@ -38,7 +37,7 @@ src/data_preprocessing/
    - Use `random.Random(config.seed)` (or a deterministic sub-seed derived from `config.seed`) for any randomness.
    - Never mutate `config` (it is a frozen dataclass).
 
-2. **Micro Pure Helpers**: Decompose the logic inside your phase into small, pure functions (like `clean_email_task` in `text_cleaner.py`) that operate on single strings, records, or lists. This makes each sub-problem independently inspectable and unit-testable.
+2. **Micro Pure Helpers**: Decompose the logic inside your phase into small, pure functions (like `clean_email_task` in `phase1_schema.py`) that operate on single strings, records, or lists. This makes each sub-problem independently inspectable and unit-testable.
 
 ## Running & Inspecting Your Phase
 
