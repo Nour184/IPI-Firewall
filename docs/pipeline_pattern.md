@@ -43,9 +43,9 @@ src/data_preprocessing/
 ## Running & Inspecting Your Phase
 
 ```python
-from src.data_preprocessing import PipelineConfig, build_pipeline
-from src.data_preprocessing.io import load_raw_bipia
-from src.data_preprocessing.phases import run_phase1_schema, run_phase2_cleaning
+from data_preprocessing import PipelineConfig, build_pipeline
+from data_preprocessing.io import load_raw_bipia
+from data_preprocessing.phases import run_phase1_schema, run_phase2_cleaning
 
 # 1. Run the full default pipeline up to your phase, saving snapshots to dataset/interim/
 pipeline = build_pipeline(config=PipelineConfig(save_interim=True))
@@ -73,6 +73,6 @@ All 6 phase stub files are already wired into `build_pipeline()` on `data-pipeli
 2. Edit **only** your phase module (`src/data_preprocessing/phases/phase2_cleaning.py`), any new helper module you need, and your dedicated test file (`tests/test_phase2_cleaning.py`).
 3. Run the test suite:
    ```bash
-   pytest -q
+   uv run pytest -q
    ```
 4. Rebase on `data-pipeline` if needed and merge back into `data-pipeline`.

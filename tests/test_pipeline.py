@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from src.data_preprocessing import (
+from data_preprocessing import (
     ContextRecord,
     PipelineConfig,
     PipelineState,
