@@ -107,8 +107,8 @@ def test_run_phase1_schema_populates_abstract_tasks_only() -> None:
     assert len(set(train_abstract_a)) > 1
     assert all(task == CANONICAL_ABSTRACT_PROMPT for task in test_abstract)
 
-    # Email task is cleaned by Problem 2; table remains untouched until Problem 3
+    # Email task is cleaned by Problem 2; table question is copied by Problem 3
     email_rec = next(r for r in state_a.raw_contexts["train"] if r.domain == "email")
     table_rec = next(r for r in state_a.raw_contexts["train"] if r.domain == "table")
     assert email_rec.user_task == "Who sent this?"
-    assert table_rec.user_task is None
+    assert table_rec.user_task == "What is A?"
