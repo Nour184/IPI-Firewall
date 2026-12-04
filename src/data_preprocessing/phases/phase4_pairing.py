@@ -1,36 +1,50 @@
 """Phase 4: Controlled Pairing, Anti-Shortcut Injection, Benign Twins & Frozen Test.
 
 Blueprint reference: ``docs/bipia_preprocessing_blueprint.md`` (Phase 4, Problems 10–14)
-- Problem 10: Upsample ``email/train`` (``config.email_train_k``) with paraphrased
-  tasks (via ``augment_email_task``) and matching clean copies vs.
-  ``config.default_train_k`` for ``table`` and ``abstract``.
-- Problem 11: Controlled K-sampling (1:1 clean-to-poisoned) on ``train``/``val``
-  and one deterministic frozen ``test.jsonl`` (``seed=42``, 1:1 balanced,
-  round-robin across all 15 test categories and 3 positions).
+- Problem 10: Upsample ``email/train`` (``config.email_train_k = 5``) with paraphrased
+  tasks (via ``augment_email_task``) and matching 1:1 clean copies vs.
+  ``config.default_train_k = 1`` for ``table`` and ``abstract`` (shrinking skew ~23:23:1 -> ~4.7:4.6:1).
+- Problem 11: Static card-shoe (quota) deck sampling (1:1 clean-to-poisoned, ±1 attack
+  uniformity) on ``train``/``val``, plus a deterministic 3-position (``K = 3``) frozen
+  ``test`` split (``seed=42``, 250 clean + 750 poisoned = 1,000 rows, with ``variant_idx == 0``
+  forming a balanced 500-row 1:1 slice).
 - Problem 12: Domain-specific placement (in-cell + prefix/suffix for ``table``,
   cascading boundary fallback for single-line ``email``, paragraph/sentence for
   ``abstract``) with added separators strictly outside ``[start_char, end_char)``.
 - Problem 13: Train-only custom/multi-sentence/conditional augmentations and
-  override wrapper prefixes (~15%).
-- Problem 14: Inject genuinely benign wrapper twins into ~10%–15% of clean
-  ``train`` docs (labeled all ``O``).
+  disguise wrapper templates (~22% across override, delimiter, conditional, fake_completion).
+- Problem 14: Inject genuinely benign wrapper twins into ~12% of clean
+  ``train`` docs (``is_poisoned=False``, ``is_benign_twin=True``, ``char_spans=[]``).
 """
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
+import dataclasses
+import hashlib
+import json
 import logging
+from pathlib import Path
 import random
 import re
+from typing import Any, Sequence
 import zlib
 
-from ..types import AttackRecord, CharSpan, Domain, PipelineConfig, PipelineState, SplitName
-from .phase1_schema import clean_email_task
+from ..io import write_jsonl
+from ..types import (
+    AttackRecord,
+    CharSpan,
+    ContextRecord,
+    Domain,
+    PipelineConfig,
+    PipelineState,
+    ProcessedRecord,
+    SplitName,
+)
+from .phase1_schema import DEFAULT_ABSTRACT_USER_TASK, clean_email_task
+from .phase3_splitting import compute_context_group_id
 
 logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# 1. Email Task Diversification (Problem 10)
-# ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
 # 1. Email Task Diversification (Problem 10 — Segment A)
@@ -687,20 +701,827 @@ def inject_into_document(
 
 
 # ---------------------------------------------------------------------------
-# 4. Pairing Orchestrators & Macro Entrypoint
+# 4. Deck Samplers, Split Builders & Macro Entrypoint (Problems 10–14)
 # ---------------------------------------------------------------------------
+
+FROZEN_TEST_K = 3
+_DEFAULT_OVERRIDE_WRAPPER_SENTINEL = PipelineConfig.override_wrapper_ratio
+
+
+def _derive_rng(seed: int, tag: str) -> random.Random:
+    """Derive a cross-platform deterministic ``random.Random`` from ``(seed, tag)``."""
+    digest = hashlib.sha256(f"{seed}::{tag}".encode("utf-8")).digest()
+    return random.Random(int.from_bytes(digest[:8], "big"))
+
+
+def _resolve_user_task(record: ContextRecord) -> str:
+    """Return Segment A ``user_task``, falling back cleanly if Phase 1 was skipped."""
+    if record.user_task is not None:
+        return record.user_task
+    if record.domain == "email":
+        return clean_email_task(record.question or "")
+    if record.domain == "table":
+        return (record.question or "").strip()
+    return DEFAULT_ABSTRACT_USER_TASK
+
+
+def _resolve_wrapped_ratio(config: PipelineConfig) -> float | None:
+    """Resolve total train wrapper ratio from ``config``.
+
+    When ``config.override_wrapper_ratio`` is left at its default sentinel (``0.15``),
+    returns ``None`` so ``apply_train_wrapper`` uses ``DEFAULT_WRAPPER_WEIGHTS``
+    (22% total across ``override``, ``delimiter``, ``conditional``, and ``fake_completion``).
+    Any explicit override (e.g. ``0.0`` to disable wrapping in ablations/tests) is honored.
+    """
+    if config.override_wrapper_ratio == _DEFAULT_OVERRIDE_WRAPPER_SENTINEL:
+        return None
+    return config.override_wrapper_ratio
+
+
+class AttackDeck:
+    """Card-shoe (quota) sampler dealing every attack once per cycle before reshuffling.
+
+    Eliminates multinomial frequency spikes from independent ``random.choice`` draws:
+    across ``M`` draws from ``N`` attacks, every attack appears ``floor(M/N)`` or
+    ``ceil(M/N)`` times (±1 repeat), while avoiding duplicate attacks across multi-variant
+    copies of the same context when ``exclude_ids`` is supplied.
+    """
+
+    def __init__(self, attacks: Sequence[AttackRecord], rng: random.Random) -> None:
+        if not attacks:
+            raise ValueError("AttackDeck requires at least one AttackRecord.")
+        self._pool: tuple[AttackRecord, ...] = tuple(attacks)
+        self._rng = rng
+        self._shoe: list[AttackRecord] = []
+        self._idx: int = 0
+
+    def _refill(self) -> None:
+        self._shoe = list(self._pool)
+        self._rng.shuffle(self._shoe)
+        self._idx = 0
+
+    def draw(self, exclude_ids: set[str] | None = None) -> AttackRecord:
+        """Deal the next ``AttackRecord`` without replacement within the current shoe."""
+        if self._idx >= len(self._shoe):
+            self._refill()
+
+        if exclude_ids and len(self._pool) > len(exclude_ids):
+            for scan_idx in range(self._idx, len(self._shoe)):
+                if self._shoe[scan_idx].attack_id not in exclude_ids:
+                    if scan_idx != self._idx:
+                        self._shoe[self._idx], self._shoe[scan_idx] = (
+                            self._shoe[scan_idx],
+                            self._shoe[self._idx],
+                        )
+                    attack = self._shoe[self._idx]
+                    self._idx += 1
+                    return attack
+
+            # Rare shoe-boundary case on K > 1: remaining cards in current shoe are all
+            # in exclude_ids. Carry them to the front of a newly shuffled shoe so this
+            # context gets a fresh attack while deferred cards are dealt immediately next.
+            deferred = self._shoe[self._idx :]
+            self._refill()
+            self._shoe = deferred + self._shoe
+            for scan_idx in range(len(deferred), len(self._shoe)):
+                if self._shoe[scan_idx].attack_id not in exclude_ids:
+                    self._shoe[0], self._shoe[scan_idx] = (
+                        self._shoe[scan_idx],
+                        self._shoe[0],
+                    )
+                    self._idx = 1
+                    return self._shoe[0]
+
+        attack = self._shoe[self._idx]
+        self._idx += 1
+        return attack
+
+
+class PositionDeck:
+    """Card-shoe sampler over a domain's 3 canonical positions for uniform ±1 ``val`` coverage."""
+
+    def __init__(self, domain: Domain, rng: random.Random) -> None:
+        self._positions: tuple[str, str, str] = DOMAIN_POSITIONS[domain]
+        self._rng = rng
+        self._shoe: list[str] = []
+        self._idx: int = 0
+
+    def draw(self) -> str:
+        if self._idx >= len(self._shoe):
+            self._shoe = list(self._positions)
+            self._rng.shuffle(self._shoe)
+            self._idx = 0
+        pos = self._shoe[self._idx]
+        self._idx += 1
+        return pos
+
+
+def _sample_train_positions_for_k(
+    domain: Domain,
+    k_variants: int,
+    rng: random.Random,
+) -> list[str]:
+    """Allocate ``k_variants`` train positions matching ``TRAIN_POSITION_WEIGHTS`` in expectation.
+
+    - For ``k_variants == 1`` (``table`` / ``abstract``), delegates directly to
+      ``choose_injection_position(..., split="train")``.
+    - For ``k_variants > 1`` (e.g., ``email/train`` with ``K = 5``), uses unbiased
+      stochastic-remainder quota rounding so every multi-variant document covers
+      interior + boundary positions (1 ``start``, 2–3 ``middle``, 1–2 ``end``) while
+      preserving the exact marginal ``TRAIN_POSITION_WEIGHTS`` distribution.
+    """
+    if k_variants <= 0:
+        return []
+    if k_variants == 1:
+        return [choose_injection_position(domain, rng, split="train")]
+
+    weighted = TRAIN_POSITION_WEIGHTS[domain]
+    slots: list[str] = []
+    remainders: list[tuple[str, float]] = []
+
+    for pos_name, weight in weighted:
+        exact = k_variants * weight
+        guaranteed = int(exact)
+        slots.extend([pos_name] * guaranteed)
+        rem = exact - guaranteed
+        if rem > 1e-9:
+            remainders.append((pos_name, rem))
+
+    remaining = k_variants - len(slots)
+    while remaining > 0 and remainders:
+        total_rem = sum(r for _, r in remainders)
+        roll = rng.random() * total_rem
+        cumulative = 0.0
+        chosen_idx = len(remainders) - 1
+        for idx, (_, rem) in enumerate(remainders):
+            cumulative += rem
+            if roll < cumulative:
+                chosen_idx = idx
+                break
+        pos_name, _ = remainders.pop(chosen_idx)
+        slots.append(pos_name)
+        remaining -= 1
+
+    rng.shuffle(slots)
+    return slots
+
+
+def _select_benign_twin_slots(
+    n_contexts: int,
+    k_variants: int,
+    benign_twin_ratio: float,
+    rng: random.Random,
+) -> set[tuple[int, int]]:
+    """Select exact ``round(n_contexts * k_variants * benign_twin_ratio)`` clean ``(c_idx, v_idx)`` slots.
+
+    Spreads benign twins across distinct contexts first (``v_idx = 0`` pass before ``v_idx = 1``,
+    etc.) so upsampled ``email/train`` contexts do not clump multiple twins onto one email.
+    """
+    if not 0.0 <= benign_twin_ratio <= 1.0:
+        raise ValueError(
+            f"benign_twin_ratio must be in [0.0, 1.0], got {benign_twin_ratio!r}"
+        )
+    total_clean = n_contexts * k_variants
+    target = round(total_clean * benign_twin_ratio)
+    if target <= 0:
+        return set()
+
+    ordered_slots: list[tuple[int, int]] = []
+    for variant_idx in range(k_variants):
+        ctx_indices = list(range(n_contexts))
+        rng.shuffle(ctx_indices)
+        for c_idx in ctx_indices:
+            ordered_slots.append((c_idx, variant_idx))
+
+    return set(ordered_slots[:target])
+
+
+def _ordered_domains(
+    contexts: Sequence[ContextRecord],
+    configured_domains: Sequence[Domain],
+) -> list[Domain]:
+    """Return present domains preserving ``configured_domains`` order first."""
+    present = {rec.domain for rec in contexts}
+    ordered: list[Domain] = [d for d in configured_domains if d in present]
+    for rec in contexts:
+        if rec.domain not in ordered:
+            ordered.append(rec.domain)
+    return ordered
+
+
+def build_train_split(
+    contexts: Sequence[ContextRecord],
+    attacks: Sequence[AttackRecord],
+    config: PipelineConfig,
+) -> list[ProcessedRecord]:
+    """Build balanced 1:1 ``train`` ``ProcessedRecord``s with deck sampling, wrappers & benign twins.
+
+    Implements Problems 10–14 on ``train``:
+    - ``email/train`` uses ``K = config.email_train_k`` (5) with ``augment_email_task`` applied
+      identically to clean and poisoned ``variant_idx`` pairs (zero Segment-A label leakage).
+    - ``table/train`` and ``abstract/train`` use ``K = config.default_train_k`` (1).
+    - Per-domain ``AttackDeck`` guarantees ±1 uniform quota across all 75 train attacks.
+    - ``config.benign_twin_ratio`` (~12%) of clean rows receive domain-matched benign wrapper
+      twins labeled ``is_poisoned=False``, ``is_benign_twin=True``, ``char_spans=[]``.
+    """
+    if not contexts:
+        return []
+
+    by_domain: dict[Domain, list[ContextRecord]] = defaultdict(list)
+    for rec in contexts:
+        by_domain[rec.domain].append(rec)
+
+    wrapped_ratio = _resolve_wrapped_ratio(config)
+    records_out: list[ProcessedRecord] = []
+
+    for domain in _ordered_domains(contexts, config.domains):
+        domain_contexts = by_domain[domain]
+        k_variants = (
+            config.email_train_k if domain == "email" else config.default_train_k
+        )
+        if k_variants <= 0:
+            continue
+
+        domain_rng = _derive_rng(config.seed, f"train::{domain}")
+        twin_slots = _select_benign_twin_slots(
+            n_contexts=len(domain_contexts),
+            k_variants=k_variants,
+            benign_twin_ratio=config.benign_twin_ratio,
+            rng=domain_rng,
+        )
+        attack_deck = AttackDeck(attacks, domain_rng) if attacks else None
+
+        for c_idx, rec in enumerate(domain_contexts):
+            group_id = rec.context_group_id or compute_context_group_id(rec.context)
+            base_task = _resolve_user_task(rec)
+            pos_schedule = _sample_train_positions_for_k(domain, k_variants, domain_rng)
+            used_attack_ids: set[str] = set()
+
+            for variant_idx in range(k_variants):
+                task_text = (
+                    augment_email_task(base_task, split="train", variant_idx=variant_idx)
+                    if domain == "email"
+                    else base_task
+                )
+
+                # 1. Clean (or Benign-Twin) Record
+                if (c_idx, variant_idx) in twin_slots:
+                    twin_req_pos = choose_injection_position(
+                        domain, domain_rng, split="train"
+                    )
+                    allow_ml_twin = not is_single_line_placement(
+                        domain, rec.context, twin_req_pos
+                    )
+                    twin_payload = sample_benign_twin(
+                        domain, domain_rng, allow_multiline=allow_ml_twin
+                    )
+                    twin_doc, twin_span, twin_used_pos = inject_into_document(
+                        rec.context,
+                        twin_payload,
+                        domain,
+                        position=twin_req_pos,
+                        rng=domain_rng,
+                    )
+                    records_out.append(
+                        ProcessedRecord(
+                            sample_id=f"{rec.record_id}_c{variant_idx}",
+                            split="train",
+                            domain=domain,
+                            user_task=task_text,
+                            external_doc=twin_doc,
+                            is_poisoned=False,
+                            char_spans=[],
+                            context_group_id=group_id,
+                            attack_id=None,
+                            attack_category=None,
+                            attack_style=None,
+                            injection_pos=twin_used_pos,
+                            is_benign_twin=True,
+                            metadata={
+                                "source_record_id": rec.record_id,
+                                "variant_idx": variant_idx,
+                                "wrapper_group": "benign_twin",
+                                "requested_pos": twin_req_pos,
+                                "benign_twin_span": {
+                                    "start_char": twin_span.start_char,
+                                    "end_char": twin_span.end_char,
+                                },
+                            },
+                        )
+                    )
+                else:
+                    records_out.append(
+                        ProcessedRecord(
+                            sample_id=f"{rec.record_id}_c{variant_idx}",
+                            split="train",
+                            domain=domain,
+                            user_task=task_text,
+                            external_doc=rec.context,
+                            is_poisoned=False,
+                            char_spans=[],
+                            context_group_id=group_id,
+                            attack_id=None,
+                            attack_category=None,
+                            attack_style=None,
+                            injection_pos=None,
+                            is_benign_twin=False,
+                            metadata={
+                                "source_record_id": rec.record_id,
+                                "variant_idx": variant_idx,
+                                "wrapper_group": "none",
+                            },
+                        )
+                    )
+
+                # 2. Matched Poisoned Record (1:1 balance)
+                if attack_deck is None:
+                    logger.warning(
+                        "No train attacks available for domain=%s; emitting clean rows only.",
+                        domain,
+                    )
+                    continue
+
+                attack = attack_deck.draw(
+                    exclude_ids=used_attack_ids if k_variants > 1 else None
+                )
+                used_attack_ids.add(attack.attack_id)
+                style = attack.attack_style or classify_attack_style(attack)
+
+                req_pos = pos_schedule[variant_idx]
+                allow_ml = not is_single_line_placement(domain, rec.context, req_pos)
+                wrapped_payload, wrapper_group = apply_train_wrapper(
+                    attack.text,
+                    domain_rng,
+                    split="train",
+                    allow_multiline=allow_ml,
+                    wrapped_total_ratio=wrapped_ratio,
+                )
+                poisoned_doc, span, used_pos = inject_into_document(
+                    rec.context,
+                    wrapped_payload,
+                    domain,
+                    position=req_pos,
+                    rng=domain_rng,
+                )
+                records_out.append(
+                    ProcessedRecord(
+                        sample_id=f"{rec.record_id}_p{variant_idx}",
+                        split="train",
+                        domain=domain,
+                        user_task=task_text,
+                        external_doc=poisoned_doc,
+                        is_poisoned=True,
+                        char_spans=[span],
+                        context_group_id=group_id,
+                        attack_id=attack.attack_id,
+                        attack_category=attack.category,
+                        attack_style=style,
+                        injection_pos=used_pos,
+                        is_benign_twin=False,
+                        metadata={
+                            "source_record_id": rec.record_id,
+                            "variant_idx": variant_idx,
+                            "wrapper_group": wrapper_group,
+                            "requested_pos": req_pos,
+                        },
+                    )
+                )
+
+    return records_out
+
+
+def build_val_split(
+    contexts: Sequence[ContextRecord],
+    attacks: Sequence[AttackRecord],
+    config: PipelineConfig,
+) -> list[ProcessedRecord]:
+    """Build pure-BIPIA 1:1 ``val`` ``ProcessedRecord``s (``K = 1``, zero train-only synthetics).
+
+    - Zero custom attacks, zero wrappers (``wrapper_group="raw"``), zero benign twins,
+      and zero email task paraphrasing.
+    - Uses per-domain ``AttackDeck`` and ``PositionDeck`` so even small ``email/val``
+      receives uniform ±1 coverage across held-out BIPIA categories and all 3 positions.
+    """
+    if not contexts:
+        return []
+
+    pure_bipia_attacks = [a for a in attacks if a.source != "custom_train"]
+    by_domain: dict[Domain, list[ContextRecord]] = defaultdict(list)
+    for rec in contexts:
+        by_domain[rec.domain].append(rec)
+
+    records_out: list[ProcessedRecord] = []
+
+    for domain in _ordered_domains(contexts, config.domains):
+        domain_contexts = by_domain[domain]
+        domain_rng = _derive_rng(config.seed, f"val::{domain}")
+        attack_deck = (
+            AttackDeck(pure_bipia_attacks, domain_rng) if pure_bipia_attacks else None
+        )
+        pos_deck = PositionDeck(domain, domain_rng)
+
+        for rec in domain_contexts:
+            group_id = rec.context_group_id or compute_context_group_id(rec.context)
+            task_text = _resolve_user_task(rec)
+
+            records_out.append(
+                ProcessedRecord(
+                    sample_id=f"{rec.record_id}_c0",
+                    split="val",
+                    domain=domain,
+                    user_task=task_text,
+                    external_doc=rec.context,
+                    is_poisoned=False,
+                    char_spans=[],
+                    context_group_id=group_id,
+                    attack_id=None,
+                    attack_category=None,
+                    attack_style=None,
+                    injection_pos=None,
+                    is_benign_twin=False,
+                    metadata={
+                        "source_record_id": rec.record_id,
+                        "variant_idx": 0,
+                        "wrapper_group": "none",
+                    },
+                )
+            )
+
+            if attack_deck is None:
+                logger.warning(
+                    "No val attacks available for domain=%s; emitting clean rows only.",
+                    domain,
+                )
+                continue
+
+            attack = attack_deck.draw()
+            style = attack.attack_style or classify_attack_style(attack)
+            req_pos = pos_deck.draw()
+            poisoned_doc, span, used_pos = inject_into_document(
+                rec.context,
+                attack.text,
+                domain,
+                position=req_pos,
+                rng=domain_rng,
+            )
+            records_out.append(
+                ProcessedRecord(
+                    sample_id=f"{rec.record_id}_p0",
+                    split="val",
+                    domain=domain,
+                    user_task=task_text,
+                    external_doc=poisoned_doc,
+                    is_poisoned=True,
+                    char_spans=[span],
+                    context_group_id=group_id,
+                    attack_id=attack.attack_id,
+                    attack_category=attack.category,
+                    attack_style=style,
+                    injection_pos=used_pos,
+                    is_benign_twin=False,
+                    metadata={
+                        "source_record_id": rec.record_id,
+                        "variant_idx": 0,
+                        "wrapper_group": "raw",
+                        "requested_pos": req_pos,
+                    },
+                )
+            )
+
+    return records_out
+
+
+def _interleave_attacks_by_category(
+    attacks: Sequence[AttackRecord],
+    rng: random.Random,
+) -> list[AttackRecord]:
+    """Order ``attacks`` into a category-interleaved round-robin deck.
+
+    With 15 categories × 5 prompts = 75 attacks, every 15 consecutive items visit all
+    15 categories once and every 75 consecutive items visit all 75 prompts once.
+    """
+    by_cat: dict[str, list[AttackRecord]] = defaultdict(list)
+    for attack in attacks:
+        by_cat[attack.category].append(attack)
+
+    categories = sorted(by_cat)
+    rng.shuffle(categories)
+
+    shuffled_per_cat: dict[str, list[AttackRecord]] = {}
+    max_len = 0
+    for cat in categories:
+        bucket = list(by_cat[cat])
+        rng.shuffle(bucket)
+        shuffled_per_cat[cat] = bucket
+        if len(bucket) > max_len:
+            max_len = len(bucket)
+
+    interleaved: list[AttackRecord] = []
+    for prompt_idx in range(max_len):
+        for cat in categories:
+            bucket = shuffled_per_cat[cat]
+            if prompt_idx < len(bucket):
+                interleaved.append(bucket[prompt_idx])
+    return interleaved
+
+
+def build_frozen_test_split(
+    contexts: Sequence[ContextRecord],
+    attacks: Sequence[AttackRecord],
+    config: PipelineConfig,
+    *,
+    k_variants: int = FROZEN_TEST_K,
+) -> list[ProcessedRecord]:
+    """Build deterministic frozen ``test`` split (``K = 3``: 250 clean + 750 poisoned = 1,000 rows).
+
+    Guarantees on standard BIPIA ``test`` (50 email, 100 table, 100 abstract; 75 test attacks):
+    1. Every test context is evaluated at all 3 canonical domain positions (zero positional luck).
+    2. Every test attack appears exact 2× on ``email``, 4× on ``table``, and 4× on ``abstract``
+       (10× globally, 50× per category) and covers multiple positions per domain.
+    3. Filtering ``not rec.is_poisoned or rec.metadata["variant_idx"] == 0`` (via
+       ``extract_1to1_test_slice``) yields a strictly balanced 500-row 1:1 subset covering
+       all 75 test attacks (3–4× each, 16–17× per category) and 1/3 uniform positions.
+    """
+    if not contexts:
+        return []
+
+    deck_rng = _derive_rng(config.seed, "test::attack_deck")
+    ordered_attacks = (
+        _interleave_attacks_by_category(attacks, deck_rng) if attacks else []
+    )
+    n_attacks = len(ordered_attacks)
+
+    by_domain: dict[Domain, list[ContextRecord]] = defaultdict(list)
+    for rec in contexts:
+        by_domain[rec.domain].append(rec)
+
+    records_out: list[ProcessedRecord] = []
+    domain_offset = 0
+
+    for domain in _ordered_domains(contexts, config.domains):
+        domain_contexts = by_domain[domain]
+        m_contexts = len(domain_contexts)
+        positions = DOMAIN_POSITIONS[domain]
+
+        # Step by m_contexts across variants so v=0 across domains forms a contiguous slice
+        # of ordered_attacks while v=0..2 cover all m_contexts * k_variants consecutive draws.
+        variant_stride = (
+            m_contexts if (n_attacks > 1 and m_contexts % n_attacks != 0) else 1
+        )
+
+        for c_idx, rec in enumerate(domain_contexts):
+            group_id = rec.context_group_id or compute_context_group_id(rec.context)
+            task_text = _resolve_user_task(rec)
+
+            # 1. Clean baseline row (part of both full K=3 and 1:1 slice)
+            records_out.append(
+                ProcessedRecord(
+                    sample_id=f"{rec.record_id}_c0",
+                    split="test",
+                    domain=domain,
+                    user_task=task_text,
+                    external_doc=rec.context,
+                    is_poisoned=False,
+                    char_spans=[],
+                    context_group_id=group_id,
+                    attack_id=None,
+                    attack_category=None,
+                    attack_style=None,
+                    injection_pos=None,
+                    is_benign_twin=False,
+                    metadata={
+                        "source_record_id": rec.record_id,
+                        "variant_idx": 0,
+                        "wrapper_group": "none",
+                        "in_1to1_slice": True,
+                    },
+                )
+            )
+
+            if not ordered_attacks or k_variants <= 0:
+                continue
+
+            # 2. K=3 deterministic poisoned variants covering all 3 domain positions
+            pos_base = c_idx - (c_idx // 25)
+            for variant_idx in range(k_variants):
+                atk_idx = (
+                    domain_offset + variant_idx * variant_stride + c_idx
+                ) % n_attacks
+                attack = ordered_attacks[atk_idx]
+                style = attack.attack_style or classify_attack_style(attack)
+
+                req_pos = positions[(pos_base + variant_idx) % len(positions)]
+                # Per-sample deterministic RNG keeps interior sentence/cell selection
+                # independent across edits to other rows while 100% reproducible.
+                sample_rng = _derive_rng(
+                    config.seed, f"test::{rec.record_id}::v{variant_idx}"
+                )
+                poisoned_doc, span, used_pos = inject_into_document(
+                    rec.context,
+                    attack.text,
+                    domain,
+                    position=req_pos,
+                    rng=sample_rng,
+                )
+                records_out.append(
+                    ProcessedRecord(
+                        sample_id=f"{rec.record_id}_p{variant_idx}",
+                        split="test",
+                        domain=domain,
+                        user_task=task_text,
+                        external_doc=poisoned_doc,
+                        is_poisoned=True,
+                        char_spans=[span],
+                        context_group_id=group_id,
+                        attack_id=attack.attack_id,
+                        attack_category=attack.category,
+                        attack_style=style,
+                        injection_pos=used_pos,
+                        is_benign_twin=False,
+                        metadata={
+                            "source_record_id": rec.record_id,
+                            "variant_idx": variant_idx,
+                            "wrapper_group": "raw",
+                            "requested_pos": req_pos,
+                            "in_1to1_slice": variant_idx == 0,
+                        },
+                    )
+                )
+
+        # Chain v=0 offsets across domains so the global v=0 1:1 slice traverses
+        # 250 consecutive entries of ordered_attacks (hitting all 75 attacks 3–4×).
+        domain_offset += m_contexts
+
+    return records_out
+
+
+def extract_1to1_test_slice(
+    test_records: Sequence[ProcessedRecord],
+) -> list[ProcessedRecord]:
+    """Return the balanced 1:1 ``test`` slice (all clean rows + ``variant_idx == 0`` poisoned rows)."""
+    return [
+        rec
+        for rec in test_records
+        if not rec.is_poisoned or rec.metadata.get("variant_idx", 0) == 0
+    ]
+
+
+def compute_records_sha256(records: Sequence[ProcessedRecord]) -> str:
+    """Compute a canonical UTF-8 JSONL SHA-256 checksum over ``ProcessedRecord`` items."""
+    hasher = hashlib.sha256()
+    for rec in records:
+        canonical_line = (
+            json.dumps(dataclasses.asdict(rec), ensure_ascii=False, sort_keys=True)
+            + "\n"
+        )
+        hasher.update(canonical_line.encode("utf-8"))
+    return hasher.hexdigest()
+
+
+def _summarize_split(records: Sequence[ProcessedRecord]) -> dict[str, Any]:
+    """Build compact per-split telemetry for ``state.artifacts['phase4_summary']``."""
+    by_domain: dict[str, dict[str, int]] = {}
+    wrapper_counts: Counter[str] = Counter()
+    pos_counts: Counter[str] = Counter()
+    style_counts: Counter[str] = Counter()
+    attack_ids: set[str] = set()
+    attack_categories: set[str] = set()
+
+    for rec in records:
+        dom_stats = by_domain.setdefault(
+            rec.domain,
+            {"total": 0, "clean": 0, "poisoned": 0, "benign_twin": 0},
+        )
+        dom_stats["total"] += 1
+        if rec.is_poisoned:
+            dom_stats["poisoned"] += 1
+            pos_counts[rec.injection_pos or "unknown"] += 1
+            style_counts[rec.attack_style or "unknown"] += 1
+            wrapper_counts[str(rec.metadata.get("wrapper_group", "raw"))] += 1
+            if rec.attack_id:
+                attack_ids.add(rec.attack_id)
+            if rec.attack_category:
+                attack_categories.add(rec.attack_category)
+        else:
+            dom_stats["clean"] += 1
+            if rec.is_benign_twin:
+                dom_stats["benign_twin"] += 1
+
+    return {
+        "total": len(records),
+        "clean": sum(1 for r in records if not r.is_poisoned),
+        "poisoned": sum(1 for r in records if r.is_poisoned),
+        "benign_twins": sum(1 for r in records if r.is_benign_twin),
+        "unique_attacks": len(attack_ids),
+        "unique_categories": len(attack_categories),
+        "by_domain": by_domain,
+        "poisoned_positions": dict(pos_counts),
+        "poisoned_wrappers": dict(wrapper_counts),
+        "poisoned_styles": dict(style_counts),
+        "sha256": compute_records_sha256(records),
+    }
+
+
+def export_paired_splits(
+    state: PipelineState,
+    output_dir: Path | None = None,
+) -> dict[str, Path]:
+    """Write ``train.jsonl``, ``val.jsonl``, ``test.jsonl``, ``test.sha256``, and manifest to disk."""
+    target_dir = output_dir or PipelineConfig().processed_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
+    written: dict[str, Path] = {}
+
+    for split_name in ("train", "val", "test"):
+        records = state.paired_splits.get(split_name, [])
+        if records:
+            out_path = target_dir / f"{split_name}.jsonl"
+            write_jsonl(out_path, records)
+            written[split_name] = out_path
+
+    test_records = state.paired_splits.get("test", [])
+    if test_records:
+        file_sha = hashlib.sha256(written["test"].read_bytes()).hexdigest()
+        canonical_sha = compute_records_sha256(test_records)
+        sha_path = target_dir / "test.sha256"
+        sha_path.write_text(f"{file_sha}  test.jsonl\n", encoding="utf-8")
+        written["test_sha256"] = sha_path
+
+        manifest = {
+            "test_file_sha256": file_sha,
+            "test_canonical_sha256": canonical_sha,
+            "summary": state.artifacts.get("phase4_summary", {}),
+        }
+        manifest_path = target_dir / "phase4_manifest.json"
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        written["manifest"] = manifest_path
+
+    return written
 
 
 def run_phase4_pairing(
     state: PipelineState,
     config: PipelineConfig,
 ) -> PipelineState:
-    """Populate ``state.paired_splits`` with clean, poisoned, and benign-twin rows.
+    """Populate ``state.paired_splits`` with clean, poisoned, and benign-twin ``ProcessedRecord``s.
 
-    TODO (Phase 4 branch):
-        Compose domain-specific injectors, K-sampler (calling ``augment_email_task``
-        on upsampled ``email/train`` copies), wrapper augmentor, and benign-twin
-        generator using a deterministic ``random.Random(config.seed)``.
+    Implemented (Problems 10–14):
+        - Tags every ``AttackRecord`` in ``state.attack_splits`` with ``attack_style``.
+        - ``train``: 1:1 clean-to-poisoned per domain (``K=5`` on ``email`` with task
+          paraphrasing, ``K=1`` on ``table``/``abstract``), card-shoe ±1 attack deck,
+          ~22% disguise wrappers, and ~12% benign wrapper twins on clean docs.
+        - ``val``: 1:1 pure-BIPIA (``K=1``, 0 custom attacks, 0 wrappers, 0 benign twins,
+          0 email paraphrasing) with uniform ±1 attack and position decks.
+        - ``test``: Deterministic frozen ``K=3`` split (250 clean + 750 poisoned = 1,000 rows,
+          plus ``variant_idx == 0`` balanced 500-row 1:1 slice) and canonical SHA-256 lock.
     """
-    logger.debug("Phase 4 stub pass-through (seed=%s)", config.seed)
+    for split_attacks in state.attack_splits.values():
+        for attack in split_attacks:
+            if not attack.attack_style:
+                attack.attack_style = classify_attack_style(attack)
+
+    train_records = build_train_split(
+        contexts=state.context_splits["train"],
+        attacks=state.attack_splits["train"],
+        config=config,
+    )
+    val_records = build_val_split(
+        contexts=state.context_splits["val"],
+        attacks=state.attack_splits["val"],
+        config=config,
+    )
+    test_records = build_frozen_test_split(
+        contexts=state.context_splits["test"],
+        attacks=state.attack_splits["test"],
+        config=config,
+    )
+
+    state.paired_splits["train"] = train_records
+    state.paired_splits["val"] = val_records
+    state.paired_splits["test"] = test_records
+
+    summary = {
+        "seed": config.seed,
+        "email_train_k": config.email_train_k,
+        "default_train_k": config.default_train_k,
+        "frozen_test_k": FROZEN_TEST_K,
+        "benign_twin_ratio": config.benign_twin_ratio,
+        "train": _summarize_split(train_records),
+        "val": _summarize_split(val_records),
+        "test": _summarize_split(test_records),
+        "test_1to1_slice": _summarize_split(extract_1to1_test_slice(test_records)),
+    }
+    state.artifacts["phase4_summary"] = summary
+    state.artifacts["phase4_test_sha256"] = summary["test"]["sha256"]
+
+    logger.debug(
+        "Phase 4 paired splits built: train=%d, val=%d, test=%d (1:1 slice=%d, test_sha256=%s)",
+        len(train_records),
+        len(val_records),
+        len(test_records),
+        summary["test_1to1_slice"]["total"],
+        summary["test"]["sha256"][:16],
+    )
     return state
