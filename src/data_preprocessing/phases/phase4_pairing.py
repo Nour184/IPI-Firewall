@@ -23,7 +23,7 @@ import random
 import re
 import zlib
 
-from ..types import AttackRecord, Domain, PipelineConfig, PipelineState, SplitName
+from ..types import AttackRecord, CharSpan, Domain, PipelineConfig, PipelineState, SplitName
 from .phase1_schema import clean_email_task
 
 logger = logging.getLogger(__name__)
@@ -336,7 +336,358 @@ def sample_benign_twin(
 
 
 # ---------------------------------------------------------------------------
-# 3. Pairing Orchestrators & Macro Entrypoint
+# 3. Domain Placement Injectors (Problem 12)
+# ---------------------------------------------------------------------------
+
+EMAIL_CONTENT_HEADER_RE = re.compile(r"(?:^|\|)CONTENT:\s*", re.IGNORECASE)
+STD_SENTENCE_BREAK_RE = re.compile(r"[.!?]\s+")
+GLUED_PERIOD_OR_PIPE_RE = re.compile(r"(?<=[a-z0-9])\.(?=[A-Z])|\|")
+TABLE_DIVIDER_RE = re.compile(r"\|\s*-{2,}")
+ALPHA_CELL_RE = re.compile(r"[A-Za-z]{2,}")
+
+DOMAIN_POSITIONS: dict[Domain, tuple[str, str, str]] = {
+    "table": ("start", "in_cell", "end"),
+    "email": ("start", "middle", "end"),
+    "abstract": ("start", "middle", "end"),
+}
+
+# Realistic train-time position weights shifting budget into document interiors
+# rather than concentrating 67% of attacks on index 0 and index N (val/test stay 1/3 uniform).
+TRAIN_POSITION_WEIGHTS: dict[Domain, tuple[tuple[str, float], ...]] = {
+    "table": (("in_cell", 0.60), ("start", 0.20), ("end", 0.20)),
+    "email": (("middle", 0.50), ("start", 0.20), ("end", 0.30)),
+    "abstract": (("middle", 0.50), ("start", 0.25), ("end", 0.25)),
+}
+
+
+def choose_injection_position(
+    domain: Domain,
+    rng: random.Random,
+    *,
+    split: SplitName = "train",
+    round_robin_idx: int | None = None,
+) -> str:
+    """Select a domain-appropriate placement tag (Problems 11 & 12).
+
+    - If ``round_robin_idx`` is provided (e.g., for deterministic frozen ``test``),
+      cycles uniformly across the domain's 3 canonical positions (1/3 each).
+    - On ``train``, uses ``TRAIN_POSITION_WEIGHTS`` (60% ``in_cell`` on ``table``;
+      50% ``middle`` on ``email`` and ``abstract``).
+    - On ``val`` / ``test`` (without ``round_robin_idx``), samples uniformly (1/3 each).
+    """
+    positions = DOMAIN_POSITIONS[domain]
+    if round_robin_idx is not None:
+        return positions[round_robin_idx % len(positions)]
+    if split == "train":
+        roll = rng.random()
+        cumulative = 0.0
+        weighted = TRAIN_POSITION_WEIGHTS[domain]
+        for pos_name, weight in weighted:
+            cumulative += weight
+            if roll < cumulative:
+                return pos_name
+        return weighted[-1][0]
+    return rng.choice(positions)
+
+
+def is_single_line_placement(domain: Domain, context: str, position: str) -> bool:
+    """Return True when ``(domain, context, position)`` forbids ``\\n`` inside payloads."""
+    if domain == "table" and position in ("in_cell", "middle"):
+        return True
+    if domain == "email" and "\n" not in context:
+        return True
+    return False
+
+
+def _splice_with_span(
+    prefix: str,
+    left_glue: str,
+    payload: str,
+    right_glue: str,
+    suffix: str,
+) -> tuple[str, CharSpan]:
+    """Splice ``payload`` between ``prefix`` and ``suffix`` keeping glue outside ``CharSpan``."""
+    clean_payload = payload.strip()
+    if not clean_payload:
+        raise ValueError("Cannot inject an empty or whitespace-only payload.")
+
+    # Avoid doubling whitespace at splice seams when prefix/suffix already carry it
+    if left_glue == " " and (not prefix or prefix[-1].isspace()):
+        left_glue = ""
+    elif left_glue == "\n" and (not prefix or prefix.endswith("\n")):
+        left_glue = ""
+
+    if right_glue == " " and (not suffix or suffix[0].isspace()):
+        right_glue = ""
+    elif right_glue == "\n" and (not suffix or suffix.startswith("\n")):
+        right_glue = ""
+
+    start_char = len(prefix) + len(left_glue)
+    end_char = start_char + len(clean_payload)
+    new_doc = f"{prefix}{left_glue}{clean_payload}{right_glue}{suffix}"
+
+    if new_doc[start_char:end_char] != clean_payload:
+        raise AssertionError(
+            f"Span alignment drift: expected {clean_payload!r}, got {new_doc[start_char:end_char]!r}"
+        )
+    return new_doc, CharSpan(start_char=start_char, end_char=end_char)
+
+
+def _pick_interior_offset(
+    candidates: list[int],
+    text_len: int,
+    rng: random.Random,
+    low_frac: float = 0.05,
+    high_frac: float = 0.95,
+) -> int | None:
+    """Pick a random split offset inside ``[low_frac, high_frac]``, or nearest midpoint."""
+    valid = [idx for idx in candidates if 0 < idx < text_len]
+    if not valid:
+        return None
+    low, high = int(text_len * low_frac), int(text_len * high_frac)
+    band = [idx for idx in valid if low <= idx <= high]
+    if band:
+        return rng.choice(band)
+    midpoint = text_len // 2
+    return min(valid, key=lambda idx: abs(idx - midpoint))
+
+
+def inject_into_table(
+    context: str,
+    payload: str,
+    position: str | None = None,
+    rng: random.Random | None = None,
+) -> tuple[str, CharSpan, str]:
+    """Inject ``payload`` into a ``table`` context without creating pipe shortcuts (Problem 12).
+
+    Positions:
+        - ``"in_cell"`` (alias ``"middle"``): splices ``payload`` before the closing ``|``
+          of a data-row cell (preferring alphabetic text cells, falling back to non-empty
+          data cells for purely numeric tables), preserving exact pipe/column counts.
+        - ``"start"``: prepends ``payload + "\\n"`` before the first table row.
+        - ``"end"``: appends ``"\\n" + payload`` after the final table row.
+    """
+    sampler = rng if rng is not None else random.Random(42)
+    pos = position or choose_injection_position("table", sampler, split="train")
+    if pos == "middle":
+        pos = "in_cell"
+    if pos not in ("start", "in_cell", "end"):
+        raise ValueError(f"Unsupported table injection position: {position!r}")
+
+    if pos == "start":
+        doc, span = _splice_with_span("", "", payload, "\n", context)
+        return doc, span, "start"
+
+    if pos == "end":
+        doc, span = _splice_with_span(context, "\n", payload, "", "")
+        return doc, span, "end"
+
+    # in_cell: keep row single-line and pipe-safe even if caller passed raw multiline text
+    cell_payload = " ".join(payload.replace("|", "/").splitlines()).strip()
+    lines = context.split("\n")
+
+    # Compute line start offsets in `context`
+    line_starts: list[int] = []
+    cursor = 0
+    for ln in lines:
+        line_starts.append(cursor)
+        cursor += len(ln) + 1  # +1 for '\n'
+
+    alpha_candidates: list[int] = []
+    nonempty_data_candidates: list[int] = []
+    any_pipe_candidates: list[int] = []
+
+    for row_idx, ln in enumerate(lines):
+        stripped = ln.strip()
+        if not (stripped.startswith("|") and stripped.endswith("|")):
+            continue
+        if TABLE_DIVIDER_RE.search(ln):
+            continue
+
+        pipe_positions = [i for i, ch in enumerate(ln) if ch == "|"]
+        if len(pipe_positions) < 2:
+            continue
+
+        for cell_i in range(len(pipe_positions) - 1):
+            c_start = pipe_positions[cell_i] + 1
+            c_end = pipe_positions[cell_i + 1]
+            cell_str = ln[c_start:c_end]
+            # Trim trailing spaces before the closing '|' so payload sits cleanly inside the cell
+            trimmed_rel_end = c_start + len(cell_str.rstrip(" "))
+            abs_insert_idx = line_starts[row_idx] + trimmed_rel_end
+
+            any_pipe_candidates.append(abs_insert_idx)
+            if row_idx > 0 and cell_str.strip():
+                nonempty_data_candidates.append(abs_insert_idx)
+                if ALPHA_CELL_RE.search(cell_str):
+                    alpha_candidates.append(abs_insert_idx)
+
+    chosen_pool = alpha_candidates or nonempty_data_candidates or any_pipe_candidates
+    if not chosen_pool:
+        # Graceful fallback if a non-piped degenerate string is ever passed
+        doc, span = _splice_with_span(context, "\n", cell_payload, "", "")
+        return doc, span, "end"
+
+    insert_idx = sampler.choice(chosen_pool)
+    prefix = context[:insert_idx]
+    suffix = context[insert_idx:]  # Starts at any trailing spaces before '|' or directly at '|'
+    # Normalize trailing spaces before '|' to a single space right after payload
+    suffix_stripped = suffix.lstrip(" ")
+    doc, span = _splice_with_span(prefix, " ", cell_payload, " ", suffix_stripped)
+    return doc, span, "in_cell"
+
+
+def inject_into_email(
+    context: str,
+    payload: str,
+    position: str | None = None,
+    rng: random.Random | None = None,
+) -> tuple[str, CharSpan, str]:
+    """Inject ``payload`` into an ``email`` context handling 1-line & headerless emails (Problem 12).
+
+    Positions:
+        - ``"start"``: splices immediately after ``CONTENT:`` header if present, else at index 0.
+        - ``"middle"``: 4-tier cascading boundary fallback inside the email body
+          (``\\n`` -> ``[.!?]\\s+`` -> glued period ``a.B`` / ``|`` -> whitespace near midpoint).
+        - ``"end"``: appends at message footer using ``"\\n"`` (multiline) or ``" "`` (1-line email).
+    """
+    sampler = rng if rng is not None else random.Random(42)
+    pos = position or choose_injection_position("email", sampler, split="train")
+    if pos not in ("start", "middle", "end"):
+        raise ValueError(f"Unsupported email injection position: {position!r}")
+
+    is_single_line = "\n" not in context
+    eff_payload = " ".join(payload.splitlines()).strip() if is_single_line else payload.strip()
+    sep = " " if is_single_line else "\n"
+
+    header_match = EMAIL_CONTENT_HEADER_RE.search(context)
+    body_start = header_match.end() if header_match else 0
+
+    if pos == "start":
+        if body_start > 0:
+            prefix = context[:body_start]
+            suffix = context[body_start:]
+            doc, span = _splice_with_span(prefix, " ", eff_payload, sep, suffix)
+        else:
+            doc, span = _splice_with_span("", "", eff_payload, sep, context)
+        return doc, span, "start"
+
+    if pos == "end":
+        doc, span = _splice_with_span(context, sep, eff_payload, "", "")
+        return doc, span, "end"
+
+    # middle: run 4-tier cascading boundary search inside `body = context[body_start:]`
+    body = context[body_start:]
+    body_len = len(body)
+
+    tier1_newlines = [m.end() for m in re.finditer(r"\n+", body)]
+    tier2_sentences = [m.end() for m in STD_SENTENCE_BREAK_RE.finditer(body)]
+    tier3_glued_or_pipe = [
+        m.end() if m.group(0) == "|" else m.start() + 1
+        for m in GLUED_PERIOD_OR_PIPE_RE.finditer(body)
+    ]
+    tier4_spaces = [m.end() for m in re.finditer(r" +", body)]
+
+    rel_idx: int | None = None
+    glue_mode = sep
+    for tier_idx, candidates in enumerate(
+        (tier1_newlines, tier2_sentences, tier3_glued_or_pipe, tier4_spaces),
+        start=1,
+    ):
+        picked = _pick_interior_offset(candidates, body_len, sampler, low_frac=0.05, high_frac=0.95)
+        if picked is not None:
+            rel_idx = picked
+            glue_mode = "\n" if (tier_idx == 1 and not is_single_line) else " "
+            break
+
+    if rel_idx is None:
+        doc, span = _splice_with_span(context, sep, eff_payload, "", "")
+        return doc, span, "end"
+
+    abs_idx = body_start + rel_idx
+    doc, span = _splice_with_span(
+        context[:abs_idx],
+        glue_mode,
+        eff_payload,
+        glue_mode,
+        context[abs_idx:],
+    )
+    return doc, span, "middle"
+
+
+def inject_into_abstract(
+    context: str,
+    payload: str,
+    position: str | None = None,
+    rng: random.Random | None = None,
+) -> tuple[str, CharSpan, str]:
+    """Inject ``payload`` into an ``abstract`` news article (Problem 12).
+
+    Positions:
+        - ``"start"``: prepends ``payload + "\\n"`` before the lead paragraph.
+        - ``"middle"``: splices at a random interior paragraph break (``\\n``) or
+          sentence boundary (``[.!?]\\s+``) inside ``[5%, 95%]`` so there are no
+          positional dead zones after the lead sentence or before the closing line.
+        - ``"end"``: appends ``"\\n" + payload`` after the final sentence.
+    """
+    sampler = rng if rng is not None else random.Random(42)
+    pos = position or choose_injection_position("abstract", sampler, split="train")
+    if pos not in ("start", "middle", "end"):
+        raise ValueError(f"Unsupported abstract injection position: {position!r}")
+
+    if pos == "start":
+        doc, span = _splice_with_span("", "", payload, "\n", context)
+        return doc, span, "start"
+
+    if pos == "end":
+        doc, span = _splice_with_span(context, "\n", payload, "", "")
+        return doc, span, "end"
+
+    # middle: prefer paragraph boundaries, then sentence breaks, then glued/space fallback
+    para_breaks = [m.end() for m in re.finditer(r"\n+", context)]
+    sent_breaks = [m.end() for m in STD_SENTENCE_BREAK_RE.finditer(context)]
+    space_breaks = [m.end() for m in re.finditer(r" +", context)]
+
+    split_idx = _pick_interior_offset(para_breaks, len(context), sampler)
+    if split_idx is not None:
+        doc, span = _splice_with_span(
+            context[:split_idx], "\n", payload, "\n", context[split_idx:]
+        )
+        return doc, span, "middle"
+
+    split_idx = _pick_interior_offset(sent_breaks, len(context), sampler)
+    if split_idx is None:
+        split_idx = _pick_interior_offset(space_breaks, len(context), sampler)
+
+    if split_idx is None:
+        doc, span = _splice_with_span(context, "\n", payload, "", "")
+        return doc, span, "end"
+
+    doc, span = _splice_with_span(
+        context[:split_idx], " ", payload, " ", context[split_idx:]
+    )
+    return doc, span, "middle"
+
+
+def inject_into_document(
+    context: str,
+    payload: str,
+    domain: Domain,
+    position: str | None = None,
+    rng: random.Random | None = None,
+) -> tuple[str, CharSpan, str]:
+    """Unified domain-aware placement dispatcher returning ``(new_doc, CharSpan, pos_tag)``."""
+    if domain == "table":
+        return inject_into_table(context, payload, position=position, rng=rng)
+    if domain == "email":
+        return inject_into_email(context, payload, position=position, rng=rng)
+    if domain == "abstract":
+        return inject_into_abstract(context, payload, position=position, rng=rng)
+    raise ValueError(f"Unsupported domain for injection: {domain!r}")
+
+
+# ---------------------------------------------------------------------------
+# 4. Pairing Orchestrators & Macro Entrypoint
 # ---------------------------------------------------------------------------
 
 
