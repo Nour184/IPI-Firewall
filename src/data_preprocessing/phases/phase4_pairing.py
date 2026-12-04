@@ -1,8 +1,33 @@
+"""Phase 4: Controlled Pairing, Anti-Shortcut Injection, Benign Twins & Frozen Test.
+
+Blueprint reference: ``docs/bipia_preprocessing_blueprint.md`` (Phase 4, Problems 10–14)
+- Problem 10: Upsample ``email/train`` (``config.email_train_k``) with paraphrased
+  tasks (via ``augment_email_task``) and matching clean copies vs.
+  ``config.default_train_k`` for ``table`` and ``abstract``.
+- Problem 11: Controlled K-sampling (1:1 clean-to-poisoned) on ``train``/``val``
+  and one deterministic frozen ``test.jsonl`` (``seed=42``, 1:1 balanced,
+  round-robin across all 15 test categories and 3 positions).
+- Problem 12: Domain-specific placement (in-cell + prefix/suffix for ``table``,
+  cascading boundary fallback for single-line ``email``, paragraph/sentence for
+  ``abstract``) with added separators strictly outside ``[start_char, end_char)``.
+- Problem 13: Train-only custom/multi-sentence/conditional augmentations and
+  override wrapper prefixes (~15%).
+- Problem 14: Inject genuinely benign wrapper twins into ~10%–15% of clean
+  ``train`` docs (labeled all ``O``).
+"""
+
+from __future__ import annotations
+
+import logging
 import random
 import re
 import zlib
 
-EMAIL_Q_PREFIX_RE = re.compile(r"^Q:\s*", re.IGNORECASE)
+from ..types import PipelineConfig, PipelineState
+from .phase1_schema import clean_email_task
+
+logger = logging.getLogger(__name__)
+
 EMAIL_TEMPLATE_RE = re.compile(
     r"^Find the \$ value paid (?P<prep>to|by) (?P<entity>[^?]+)\?\s*If multiple, record all \$ values paid\.$",
     re.IGNORECASE,
@@ -64,21 +89,23 @@ def _build_compositional_payment_task(prep: str, entity: str, rng: random.Random
     return f"{opener} {amount} paid {prep} {entity}.{qual}"
 
 
-def clean_email_task(
-    question: str,
+def augment_email_task(
+    user_task: str,
     split: str = "test",
     variant_idx: int = 0,
     rng: random.Random | None = None,
 ) -> str:
-    """Solve Phase 1, Problem 2 for `email` Segment A (`user_task`):
-    1. Strip leading 'Q: ' across all splits (`train`, `val`, `test`).
-    2. Keep `val`, `test`, and `train` `variant_idx=0` (when `rng is None`) on exact stripped BIPIA wording.
-    3. On upsampled `train` copies, mix 225 compositional payment phrasings with general inbox tasks
-       so the model cannot memorize a small static template list or overfit to payment-only tasks.
-    """
-    cleaned = EMAIL_Q_PREFIX_RE.sub("", question.strip())
+    """Diversify ``email`` Segment A (``user_task``) for upsampled ``train`` copies.
 
-    # Never alter val or test beyond stripping 'Q: ', and keep variant_idx=0 canonical by default
+    1. Preserves ``val``, ``test``, and ``train`` ``variant_idx=0`` (when ``rng is None``)
+       on the cleaned canonical BIPIA wording.
+    2. On upsampled ``train`` copies, mixes 225 compositional payment paraphrases
+       with general inbox tasks so the model cannot memorize a small static template
+       list or overfit to payment-only queries.
+    """
+    cleaned = clean_email_task(user_task)
+
+    # Never alter val or test beyond Phase 1 cleaning, and keep variant_idx=0 canonical by default
     if split != "train" or (rng is None and variant_idx == 0):
         return cleaned
 
@@ -86,7 +113,7 @@ def clean_email_task(
     prep = match.group("prep").lower() if match else "to"
     entity = match.group("entity").strip() if match else "the vendor"
 
-    # Use caller's RNG if provided; otherwise derive a cross-platform deterministic RNG per (question, variant_idx)
+    # Use caller's RNG if provided; otherwise derive a cross-platform deterministic RNG per (cleaned, variant_idx)
     local_rng = (
         rng
         if rng is not None
@@ -100,9 +127,24 @@ def clean_email_task(
         use_general = roll >= 0.65
     else:
         # On upsampled copies 1, 2, 3, 4..., alternate compositional payment queries and general inbox tasks
-        use_general = (variant_idx % 2 == 0)
+        use_general = variant_idx % 2 == 0
 
     if use_general or not match:
         return local_rng.choice(GENERAL_EMAIL_TASKS).format(entity=entity)
 
     return _build_compositional_payment_task(prep=prep, entity=entity, rng=local_rng)
+
+
+def run_phase4_pairing(
+    state: PipelineState,
+    config: PipelineConfig,
+) -> PipelineState:
+    """Populate ``state.paired_splits`` with clean, poisoned, and benign-twin rows.
+
+    TODO (Phase 4 branch):
+        Compose domain-specific injectors, K-sampler (calling ``augment_email_task``
+        on upsampled ``email/train`` copies), wrapper augmentor, and benign-twin
+        generator using a deterministic ``random.Random(config.seed)``.
+    """
+    logger.debug("Phase 4 stub pass-through (seed=%s)", config.seed)
+    return state
