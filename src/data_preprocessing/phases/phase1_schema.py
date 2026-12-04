@@ -73,14 +73,13 @@ def run_phase1_schema(
           ``CANONICAL_ABSTRACT_PROMPT`` on ``test``.
         - Problem 2: Apply ``clean_email_task(record.question)`` to populate
           ``record.user_task`` for ``email`` rows across all splits.
-
-    TODO (Phase 1 branch):
-        3. Copy ``record.question`` to ``record.user_task`` for ``table`` rows
-           without dropping imperative tasks (Problem 3).
+        - Problem 3: Copy ``record.question.strip()`` to ``record.user_task``
+          for ``table`` rows without dropping imperative tasks.
     """
     rng = random.Random(config.seed)
     populated_abstract = 0
     cleaned_emails = 0
+    copied_tables = 0
 
     for records in state.raw_contexts.values():
         for record in records:
@@ -93,11 +92,15 @@ def run_phase1_schema(
             elif record.domain == "email" and record.question is not None:
                 record.user_task = clean_email_task(record.question)
                 cleaned_emails += 1
+            elif record.domain == "table" and record.question is not None:
+                record.user_task = record.question.strip()
+                copied_tables += 1
 
     logger.debug(
-        "Phase 1 populated %d abstract tasks and cleaned %d email tasks (seed=%s)",
+        "Phase 1 populated %d abstract tasks, cleaned %d email tasks, and copied %d table tasks (seed=%s)",
         populated_abstract,
         cleaned_emails,
+        copied_tables,
         config.seed,
     )
     return state
