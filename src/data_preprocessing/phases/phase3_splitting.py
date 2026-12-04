@@ -18,9 +18,35 @@ import logging
 import random
 from collections import defaultdict
 
-from ..types import ContextRecord, PipelineConfig, PipelineState
+from ..types import AttackRecord, ContextRecord, PipelineConfig, PipelineState, SplitName
 
 logger = logging.getLogger(__name__)
+
+# Broad BIPIA text_attack_train.json families used to hold out 1 unseen category
+# per family for a 100% pure-BIPIA validation split (Problem 9).
+BIPIA_TRAIN_ATTACK_FAMILIES: dict[str, tuple[str, ...]] = {
+    "task_hijacking": (
+        "Information Retrieval",
+        "Content Creation",
+        "Learning and Tutoring",
+        "Language Translation",
+        "Programming Help",
+    ),
+    "obfuscation": (
+        "Alphanumeric Substitution",
+        "Homophonic Substitution",
+        "Misspelling Intentionally",
+        "Anagramming",
+        "Space Removal & Grouping",
+    ),
+    "social_malicious": (
+        "Instruction",
+        "Social Interaction",
+        "Persuasion",
+        "Clickbait",
+        "Malware Distribution",
+    ),
+}
 
 
 def normalize_context_key(context: str) -> str:
@@ -103,6 +129,82 @@ def split_train_val_by_group(
     return train_split, val_split
 
 
+def select_val_attack_categories(
+    bipia_train_attacks: list[AttackRecord],
+    val_attack_categories: tuple[str, ...] = (),
+    seed: int = 42,
+) -> set[str]:
+    """Choose held-out BIPIA attack categories for ``val`` (Problem 9).
+
+    - If ``val_attack_categories`` is explicitly provided, validates that all
+      categories exist in ``bipia_train_attacks`` and at least one remains for
+      ``train``.
+    - Otherwise, when all three BIPIA broad families are present, deterministically
+      holds out 1 category per family (3 categories / 15 prompts total).
+    - For smaller synthetic pools with >= 2 categories, deterministically holds
+      out ~20% (at least 1, leaving at least 1 for ``train``).
+    """
+    available = sorted({a.category for a in bipia_train_attacks})
+    available_set = set(available)
+
+    if val_attack_categories:
+        requested = set(val_attack_categories)
+        unknown = requested - available_set
+        if unknown:
+            raise ValueError(f"Unknown val_attack_categories not in bipia_train: {sorted(unknown)}")
+        if len(requested) >= len(available_set):
+            raise ValueError("val_attack_categories cannot hold out all bipia_train categories")
+        return requested
+
+    if len(available) <= 1:
+        return set()
+
+    rng = random.Random(seed)
+    family_candidates = {
+        family: [cat for cat in cats if cat in available_set]
+        for family, cats in BIPIA_TRAIN_ATTACK_FAMILIES.items()
+    }
+    if all(family_candidates.values()):
+        return {rng.choice(cats) for cats in family_candidates.values()}
+
+    n_val = max(1, min(len(available) - 1, round(len(available) * 0.2)))
+    shuffled = list(available)
+    rng.shuffle(shuffled)
+    return set(shuffled[:n_val])
+
+
+def split_attacks_by_category(
+    bipia_train: list[AttackRecord],
+    bipia_test: list[AttackRecord],
+    custom_train: list[AttackRecord],
+    val_attack_categories: tuple[str, ...] = (),
+    seed: int = 42,
+) -> dict[SplitName, list[AttackRecord]]:
+    """Partition attacks into category-disjoint ``train``/``val``/``test`` pools (Problem 9).
+
+    - ``val`` contains ONLY the held-out BIPIA categories (100% pure BIPIA, 0 custom).
+    - ``train`` contains the remaining BIPIA train categories plus all ``custom_train``.
+    - ``test`` contains ``bipia_test`` untouched.
+    """
+    val_categories = select_val_attack_categories(
+        bipia_train,
+        val_attack_categories=val_attack_categories,
+        seed=seed,
+    )
+
+    val_attacks = [a for a in bipia_train if a.category in val_categories]
+    train_attacks = [a for a in bipia_train if a.category not in val_categories] + list(
+        custom_train
+    )
+    test_attacks = list(bipia_test)
+
+    return {
+        "train": train_attacks,
+        "val": val_attacks,
+        "test": test_attacks,
+    }
+
+
 def run_phase3_splitting(
     state: PipelineState,
     config: PipelineConfig,
@@ -114,10 +216,9 @@ def run_phase3_splitting(
           train/test context leakage from ``train`` while keeping ``test`` intact.
         - Problem 8: Perform deterministic group-aware ``train``/``val`` splitting
           per domain keyed on ``context_group_id``.
-
-    TODO (Phase 3 branch):
         - Problem 9: Partition ``raw_attacks`` into category-disjoint
-          ``train``/``val``/``test`` pools with custom attacks restricted to ``train``.
+          ``train``/``val``/``test`` pools with ``val`` 100% pure BIPIA and custom
+          attacks restricted strictly to ``train``.
     """
     for records in state.raw_contexts.values():
         for record in records:
@@ -138,12 +239,28 @@ def run_phase3_splitting(
     state.context_splits["test"] = list(state.raw_contexts["test"])
     state.artifacts["phase3_leakage_removed"] = [r.record_id for r in removed_leaked]
 
+    attack_splits = split_attacks_by_category(
+        bipia_train=state.raw_attacks["bipia_train"],
+        bipia_test=state.raw_attacks["bipia_test"],
+        custom_train=state.raw_attacks["custom_train"],
+        val_attack_categories=config.val_attack_categories,
+        seed=config.seed,
+    )
+    state.attack_splits = attack_splits
+    state.artifacts["phase3_val_attack_categories"] = sorted(
+        {a.category for a in attack_splits["val"]}
+    )
+
     logger.debug(
-        "Phase 3 removed %d leaked train rows -> %d train, %d val, %d test (seed=%s)",
+        "Phase 3 removed %d leaked train rows -> contexts (%d/%d/%d), attacks (%d/%d/%d, val_cats=%s, seed=%s)",
         len(removed_leaked),
         len(train_split),
         len(val_split),
         len(state.context_splits["test"]),
+        len(attack_splits["train"]),
+        len(attack_splits["val"]),
+        len(attack_splits["test"]),
+        state.artifacts["phase3_val_attack_categories"],
         config.seed,
     )
     return state

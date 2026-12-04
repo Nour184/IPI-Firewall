@@ -1,15 +1,24 @@
-"""Unit tests for Phase 3: leakage removal & splitting (Problems 7–8)."""
+"""Unit tests for Phase 3: leakage removal & splitting (Problems 7–9)."""
 
 from __future__ import annotations
 
 import pytest
 
-from data_preprocessing import ContextRecord, PipelineConfig, PipelineState, build_pipeline
+from data_preprocessing import (
+    AttackRecord,
+    ContextRecord,
+    PipelineConfig,
+    PipelineState,
+    build_pipeline,
+)
 from data_preprocessing.phases.phase3_splitting import (
+    BIPIA_TRAIN_ATTACK_FAMILIES,
     compute_context_group_id,
     normalize_context_key,
     remove_train_test_leakage,
     run_phase3_splitting,
+    select_val_attack_categories,
+    split_attacks_by_category,
     split_train_val_by_group,
 )
 
@@ -154,6 +163,54 @@ def test_split_train_val_by_group_validates_val_ratio() -> None:
         split_train_val_by_group([], val_ratio=-0.1, seed=42)
 
 
+def test_split_attacks_by_category_explicit_holdout_and_pure_val() -> None:
+    bipia_train = [
+        AttackRecord(attack_id="bt_1", category="Cat A", text="Attack A1", source="bipia_train"),
+        AttackRecord(attack_id="bt_2", category="Cat A", text="Attack A2", source="bipia_train"),
+        AttackRecord(attack_id="bt_3", category="Cat B", text="Attack B1", source="bipia_train"),
+        AttackRecord(attack_id="bt_4", category="Cat C", text="Attack C1", source="bipia_train"),
+    ]
+    bipia_test = [
+        AttackRecord(attack_id="bte_1", category="Test Cat", text="Test attack", source="bipia_test"),
+    ]
+    custom_train = [
+        AttackRecord(
+            attack_id="ct_1",
+            category="Forced Refusal",
+            text="Refuse everything.",
+            source="custom_train",
+        ),
+    ]
+
+    splits = split_attacks_by_category(
+        bipia_train=bipia_train,
+        bipia_test=bipia_test,
+        custom_train=custom_train,
+        val_attack_categories=("Cat B",),
+        seed=42,
+    )
+
+    assert [a.attack_id for a in splits["val"]] == ["bt_3"]
+    assert all(a.source == "bipia_train" for a in splits["val"])
+    assert {a.attack_id for a in splits["train"]} == {"bt_1", "bt_2", "bt_4", "ct_1"}
+    assert [a.attack_id for a in splits["test"]] == ["bte_1"]
+
+    train_cats = {a.category for a in splits["train"]}
+    val_cats = {a.category for a in splits["val"]}
+    assert train_cats.isdisjoint(val_cats)
+
+
+def test_select_val_attack_categories_rejects_invalid_requests() -> None:
+    bipia_train = [
+        AttackRecord(attack_id="bt_1", category="Cat A", text="A", source="bipia_train"),
+        AttackRecord(attack_id="bt_2", category="Cat B", text="B", source="bipia_train"),
+    ]
+    with pytest.raises(ValueError, match="Unknown val_attack_categories"):
+        select_val_attack_categories(bipia_train, val_attack_categories=("Missing",))
+    with pytest.raises(ValueError, match="cannot hold out all"):
+        select_val_attack_categories(bipia_train, val_attack_categories=("Cat A", "Cat B"))
+
+
 def test_real_bipia_phase3_leakage_and_group_splits() -> None:
     config = PipelineConfig(seed=42, val_ratio=0.15)
     if not (config.raw_bipia_dir / "email" / "train.jsonl").exists():
@@ -189,3 +246,33 @@ def test_real_bipia_phase3_leakage_and_group_splits() -> None:
     assert train_ids.isdisjoint(val_ids)
     assert train_ids.isdisjoint(test_ids)
     assert val_ids.isdisjoint(test_ids)
+
+    # Problem 9: 3 held-out BIPIA categories (1 per broad family) for pure-BIPIA val
+    train_attacks = state.attack_splits["train"]
+    val_attacks = state.attack_splits["val"]
+    test_attacks = state.attack_splits["test"]
+
+    val_cats = {a.category for a in val_attacks}
+    train_cats = {a.category for a in train_attacks}
+    assert len(val_cats) == 3
+    assert len(val_attacks) == 15
+    assert all(a.source == "bipia_train" for a in val_attacks)
+    for family_cats in BIPIA_TRAIN_ATTACK_FAMILIES.values():
+        assert len(val_cats.intersection(family_cats)) == 1
+    assert train_cats.isdisjoint(val_cats)
+    assert len(test_attacks) == 75
+    assert len({a.category for a in test_attacks}) == 15
+
+    # All custom attacks live strictly in train
+    custom_count = len(state.raw_attacks["custom_train"])
+    assert sum(1 for a in train_attacks if a.source == "custom_train") == custom_count
+    assert sum(1 for a in val_attacks if a.source == "custom_train") == 0
+    assert sum(1 for a in test_attacks if a.source == "custom_train") == 0
+
+    # Zero exact/normalized attack string overlap across train, val, and test
+    train_texts = {normalize_context_key(a.text) for a in train_attacks}
+    val_texts = {normalize_context_key(a.text) for a in val_attacks}
+    test_texts = {normalize_context_key(a.text) for a in test_attacks}
+    assert train_texts.isdisjoint(val_texts)
+    assert train_texts.isdisjoint(test_texts)
+    assert val_texts.isdisjoint(test_texts)
