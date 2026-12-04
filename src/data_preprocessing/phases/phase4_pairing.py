@@ -41,7 +41,7 @@ from ..types import (
     ProcessedRecord,
     SplitName,
 )
-from .phase1_schema import DEFAULT_ABSTRACT_USER_TASK, clean_email_task
+from .phase1_schema import CANONICAL_ABSTRACT_PROMPT, clean_email_task
 from .phase3_splitting import compute_context_group_id
 
 logger = logging.getLogger(__name__)
@@ -722,7 +722,7 @@ def _resolve_user_task(record: ContextRecord) -> str:
         return clean_email_task(record.question or "")
     if record.domain == "table":
         return (record.question or "").strip()
-    return DEFAULT_ABSTRACT_USER_TASK
+    return CANONICAL_ABSTRACT_PROMPT
 
 
 def _resolve_wrapped_ratio(config: PipelineConfig) -> float | None:
@@ -1302,7 +1302,8 @@ def build_frozen_test_split(
                 continue
 
             # 2. K=3 deterministic poisoned variants covering all 3 domain positions
-            pos_base = c_idx - (c_idx // 25)
+            pos_base = c_idx + (c_idx // 25)
+            pos_step = 2 if domain == "email" else 1
             for variant_idx in range(k_variants):
                 atk_idx = (
                     domain_offset + variant_idx * variant_stride + c_idx
@@ -1310,7 +1311,9 @@ def build_frozen_test_split(
                 attack = ordered_attacks[atk_idx]
                 style = attack.attack_style or classify_attack_style(attack)
 
-                req_pos = positions[(pos_base + variant_idx) % len(positions)]
+                req_pos = positions[
+                    (pos_base + pos_step * variant_idx) % len(positions)
+                ]
                 # Per-sample deterministic RNG keeps interior sentence/cell selection
                 # independent across edits to other rows while 100% reproducible.
                 sample_rng = _derive_rng(
