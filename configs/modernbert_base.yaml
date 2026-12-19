@@ -1,0 +1,44 @@
+# ModernBERT-base binary oracle config (PromptLocate Step 2)
+# Works on both Colab T4 (fp16 via precision: auto) and A100 (bf16 via precision: auto).
+
+run_name: modernbert_base
+model_type: transformer
+seed: 42
+
+# Read-only Phase 4 JSONL splits (override via CLI on Colab to point to Drive)
+train_path: dataset/processed/train.jsonl
+val_path: dataset/processed/val.jsonl
+test_path: dataset/processed/test.jsonl
+output_dir: checkpoints/modernbert_base
+
+# Deterministic prefix augmentation (shared across all 5 oracle families)
+use_prefix_augmentation: true
+min_injection_overlap: 0.50
+min_prefix_chars: 16
+snap_to_word_boundary: true
+include_isolated: true
+benign_prefixes: 1
+
+# Backbone
+pretrained_name: answerdotai/ModernBERT-base
+max_length: 1024
+
+# Optimization (expanded train is ~3.5x larger, so 2 epochs is plenty)
+epochs: 2
+batch_size: 16
+eval_batch_size: 32
+learning_rate: 3.0e-5
+weight_decay: 0.01
+warmup_ratio: 0.1
+max_grad_norm: 1.0
+grad_accum_steps: 1
+precision: auto
+num_workers: 2
+
+# Experiment tracking (disable with --no-wandb for local smoke tests)
+use_wandb: true
+wandb_project: ipi-firewall
+wandb_tags:
+  - transformer
+  - modernbert
+  - oracle

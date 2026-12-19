@@ -10,11 +10,13 @@ from .base import (
 from .config import TrainConfig
 from .metrics import compute_auroc, compute_binary_metrics, tune_threshold
 from .tracking import ExperimentLogger
+from .transformer import TransformerOracle
 
 __all__ = [
     "ExperimentLogger",
     "Oracle",
     "TrainConfig",
+    "TransformerOracle",
     "compute_auroc",
     "compute_binary_metrics",
     "get_model_class",
