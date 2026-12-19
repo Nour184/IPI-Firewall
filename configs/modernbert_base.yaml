@@ -19,9 +19,9 @@ snap_to_word_boundary: true
 include_isolated: true
 benign_prefixes: 1
 
-# Backbone
+# Backbone (1280 matches PipelineConfig.max_length from BIPIA EDA; ModernBERT supports up to 8192)
 pretrained_name: answerdotai/ModernBERT-base
-max_length: 1024
+max_length: 1280
 
 # Optimization (expanded train is ~3.5x larger, so 2 epochs is plenty)
 epochs: 2

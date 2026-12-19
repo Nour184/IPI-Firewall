@@ -34,3 +34,4 @@ packages = ["src/data_preprocessing", "src/models"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]

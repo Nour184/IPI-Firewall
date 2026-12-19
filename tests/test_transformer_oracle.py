@@ -22,6 +22,6 @@ def test_modernbert_base_yaml_loads_cleanly() -> None:
     cfg = TrainConfig.from_file(cfg_path)
     assert cfg.model_type == "transformer"
     assert cfg.pretrained_name == "answerdotai/ModernBERT-base"
-    assert cfg.max_length == 1024
+    assert cfg.max_length == 1280
     assert cfg.use_prefix_augmentation is True
     assert cfg.min_injection_overlap == 0.50
