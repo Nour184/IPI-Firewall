@@ -34,6 +34,11 @@ from data_preprocessing import (
 from data_preprocessing.io import read_jsonl
 from models import Oracle, compute_binary_metrics, load_oracle
 
+try:
+    import wandb as _wandb
+except ImportError:  # pragma: no cover - optional Colab/training dependency
+    _wandb = None
+
 
 def _is_in_1to1_slice(row: Mapping[str, Any]) -> bool:
     if not row.get("is_poisoned", False):
@@ -145,7 +150,53 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional path to save the evaluation report JSON (defaults to <checkpoint>/test_report.json).",
     )
+    parser.add_argument(
+        "--no-wandb",
+        action="store_true",
+        help="Skip logging test metrics back to the training W&B run.",
+    )
     return parser.parse_args(argv)
+
+
+def _log_report_to_wandb(checkpoint_dir: Path, report: Mapping[str, Any]) -> bool:
+    """Attach test metrics to the originating training W&B run if recorded in ``oracle_meta.json``."""
+    if _wandb is None:
+        return False
+    meta_path = checkpoint_dir / "oracle_meta.json"
+    if not meta_path.exists():
+        return False
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    wb = meta.get("wandb")
+    if not isinstance(wb, Mapping) or not wb.get("id"):
+        return False
+
+    flat: dict[str, Any] = {
+        "test/threshold": report["threshold"],
+        "test/ms_per_sample": report["ms_per_sample"],
+    }
+    for prefix, key in (
+        ("test/full", "full_test"),
+        ("test/1to1", "test_1to1_slice"),
+        ("test/prefix", "prefix_test"),
+    ):
+        for metric_name in ("f1", "precision", "recall", "fpr", "auroc", "accuracy"):
+            flat[f"{prefix}_{metric_name}"] = report[key][metric_name]
+    for domain, dom_metrics in report.get("by_domain", {}).items():
+        flat[f"test/domain_{domain}_f1"] = dom_metrics["f1"]
+        flat[f"test/domain_{domain}_auroc"] = dom_metrics["auroc"]
+
+    run = _wandb.init(
+        id=wb["id"],
+        project=wb.get("project"),
+        entity=wb.get("entity"),
+        resume="must",
+    )
+    try:
+        for k, v in flat.items():
+            run.summary[k] = v
+    finally:
+        run.finish()
+    return True
 
 
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
@@ -164,6 +215,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     out_path = args.output_json or (args.checkpoint / "test_report.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    if not args.no_wandb:
+        _log_report_to_wandb(args.checkpoint, report)
 
     full = report["full_test"]
     s11 = report["test_1to1_slice"]

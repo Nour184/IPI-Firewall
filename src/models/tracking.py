@@ -37,6 +37,17 @@ class ExperimentLogger:
     def wandb_active(self) -> bool:
         return self._wandb_run is not None
 
+    @property
+    def wandb_meta(self) -> dict[str, Any] | None:
+        """Return ``{id, project, entity}`` so ``src/test.py`` can resume this run."""
+        if self._wandb_run is None:
+            return None
+        return {
+            "id": getattr(self._wandb_run, "id", None),
+            "project": getattr(self._wandb_run, "project", None),
+            "entity": getattr(self._wandb_run, "entity", None),
+        }
+
     def log(self, metrics: Mapping[str, Any], *, step: int | None = None) -> None:
         record = dict(metrics)
         if step is not None:

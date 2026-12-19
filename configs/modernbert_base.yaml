@@ -37,6 +37,7 @@ num_workers: 2
 
 # Experiment tracking (disable with --no-wandb for local smoke tests)
 use_wandb: true
+wandb_entity: ipi-firewall
 wandb_project: ipi-firewall
 wandb_tags:
   - transformer

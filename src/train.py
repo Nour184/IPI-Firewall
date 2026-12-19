@@ -253,6 +253,7 @@ def train_pytorch_oracle(
             "threshold": best_thresh,
             "val_metrics_tuned": tuned_metrics,
             "train_config": cfg.to_dict(),
+            "wandb": logger.wandb_meta,
         },
     )
 
