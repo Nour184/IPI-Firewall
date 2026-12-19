@@ -24,7 +24,14 @@ def test_train_cli_config_overrides(tmp_path: Path) -> None:
             "1",
             "--batch-size",
             "8",
+            "--weight-decay",
+            "0.05",
+            "--warmup-ratio",
+            "0.2",
             "--no-wandb",
+            "--no-upload-checkpoint",
+            "--resume-from",
+            str(tmp_path / "prev"),
             "--output-dir",
             str(tmp_path / "out"),
         ]
@@ -32,7 +39,11 @@ def test_train_cli_config_overrides(tmp_path: Path) -> None:
     cfg = train_cli.build_config_from_args(args)
     assert cfg.epochs == 1
     assert cfg.batch_size == 8
+    assert cfg.weight_decay == pytest.approx(0.05)
+    assert cfg.warmup_ratio == pytest.approx(0.2)
     assert cfg.use_wandb is False
+    assert cfg.upload_checkpoint_to_wandb is False
+    assert args.resume_from == tmp_path / "prev"
     assert cfg.max_length == 1280
     assert cfg.output_dir == str(tmp_path / "out")
 

@@ -1,0 +1,43 @@
+# W&B Bayesian Sweep for ModernBERT-base oracle (optimizes tuned_val_f1 only — never touches test.jsonl).
+#
+# Usage on Colab (after mounting Drive and cd /content/IPI-Firewall):
+#   !wandb sweep configs/sweep_modernbert.yaml
+#   !wandb agent <entity>/<project>/<sweep_id> --count 6
+
+program: src/train.py
+method: bayes
+metric:
+  name: tuned_val_f1
+  goal: maximize
+
+parameters:
+  lr:
+    distribution: log_uniform_values
+    min: 5.0e-6
+    max: 1.0e-4
+  weight-decay:
+    distribution: log_uniform_values
+    min: 1.0e-3
+    max: 0.2
+  warmup-ratio:
+    distribution: uniform
+    min: 0.0
+    max: 0.2
+
+command:
+  - ${env}
+  - python
+  - -m
+  - src.train
+  - --config
+  - configs/modernbert_base.yaml
+  - --epochs
+  - "3"
+  - --train-path
+  - /content/drive/MyDrive/IPI-Firewall/dataset/processed/train.jsonl
+  - --val-path
+  - /content/drive/MyDrive/IPI-Firewall/dataset/processed/val.jsonl
+  - --output-dir
+  - /content/sweep_ckpts
+  - --no-upload-checkpoint
+  - ${args}

@@ -58,6 +58,7 @@ class TrainConfig:
 
     # Tracking (W&B + local fallback)
     use_wandb: bool = True
+    upload_checkpoint_to_wandb: bool = True
     wandb_project: str = "ipi-firewall"
     wandb_entity: str | None = None
     wandb_tags: list[str] = field(default_factory=list)

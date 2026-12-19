@@ -32,6 +32,7 @@ from models import (
     TrainConfig,
     compute_binary_metrics,
     get_model_class,
+    load_oracle,
     tune_threshold,
 )
 
@@ -257,6 +258,19 @@ def train_pytorch_oracle(
         },
     )
 
+    if cfg.upload_checkpoint_to_wandb:
+        logger.log_artifact(
+            best_dir,
+            name=f"{cfg.run_name}-best",
+            artifact_type="model",
+            metadata={
+                "model_type": cfg.model_type,
+                "tuned_threshold": best_thresh,
+                "tuned_val_f1": tuned_metrics["f1"],
+                "tuned_val_auroc": tuned_metrics["auroc"],
+            },
+        )
+
     elapsed = time.perf_counter() - t_start
     logger.log_summary(
         {
@@ -286,10 +300,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--weight-decay", type=float, default=None)
+    parser.add_argument("--warmup-ratio", type=float, default=None)
+    parser.add_argument("--grad-accum-steps", type=int, default=None)
     parser.add_argument("--max-length", type=int, default=None)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--device", type=str, default=None)
+    parser.add_argument(
+        "--resume-from",
+        type=Path,
+        default=None,
+        help="Optional saved checkpoint directory to continue training from.",
+    )
     parser.add_argument("--no-wandb", action="store_true", help="Disable W&B logging.")
+    parser.add_argument(
+        "--no-upload-checkpoint",
+        action="store_true",
+        help="Skip uploading the best checkpoint as a W&B Artifact (useful during sweeps).",
+    )
     return parser.parse_args(argv)
 
 
@@ -302,11 +330,16 @@ def build_config_from_args(args: argparse.Namespace) -> TrainConfig:
         "epochs": args.epochs,
         "batch_size": args.batch_size,
         "learning_rate": args.lr,
+        "weight_decay": args.weight_decay,
+        "warmup_ratio": args.warmup_ratio,
+        "grad_accum_steps": args.grad_accum_steps,
         "max_length": args.max_length,
         "seed": args.seed,
     }
     if args.no_wandb:
         overrides["use_wandb"] = False
+    if args.no_upload_checkpoint:
+        overrides["upload_checkpoint_to_wandb"] = False
     return TrainConfig.from_file(args.config, overrides=overrides)
 
 
@@ -324,7 +357,11 @@ def main(argv: Sequence[str] | None = None) -> Path:
     model_cls = get_model_class(cfg.model_type)
     logger = ExperimentLogger(cfg, Path(cfg.output_dir))
     try:
-        oracle = model_cls.from_config(cfg, device=args.device)
+        if args.resume_from is not None:
+            print(f"Resuming weights from checkpoint -> {args.resume_from}")
+            oracle = load_oracle(args.resume_from, device=args.device)
+        else:
+            oracle = model_cls.from_config(cfg, device=args.device)
         return train_pytorch_oracle(oracle, train_ds, val_ds, cfg, logger)
     finally:
         logger.finish()

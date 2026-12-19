@@ -67,6 +67,26 @@ class ExperimentLogger:
             for key, value in summary.items():
                 self._wandb_run.summary[key] = value
 
+    def log_artifact(
+        self,
+        local_dir: Path,
+        *,
+        name: str,
+        artifact_type: str = "model",
+        metadata: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Upload a checkpoint directory as a versioned W&B Artifact."""
+        if self._wandb_run is None or _wandb is None:
+            return False
+        artifact = _wandb.Artifact(
+            name=name,
+            type=artifact_type,
+            metadata=dict(metadata) if metadata else None,
+        )
+        artifact.add_dir(str(local_dir))
+        self._wandb_run.log_artifact(artifact)
+        return True
+
     def finish(self) -> None:
         if self._wandb_run is not None:
             self._wandb_run.finish()
