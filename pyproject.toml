@@ -30,7 +30,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/data_preprocessing"]
+packages = ["src/data_preprocessing", "src/models"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
