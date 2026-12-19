@@ -5,6 +5,7 @@
 #   !wandb agent <entity>/<project>/<sweep_id> --count 6
 
 program: src/train.py
+project: ipi-firewall
 method: bayes
 metric:
   name: tuned_val_f1
