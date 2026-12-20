@@ -52,6 +52,7 @@ def evaluate_oracle_on_rows(
     rows: Sequence[Mapping[str, Any]],
     *,
     batch_size: int = 32,
+    threshold: float | None = None,
 ) -> dict[str, Any]:
     """Run Stage 1 oracle binary evaluation on raw ``test.jsonl`` rows."""
     texts = [str(r["external_doc"]) for r in rows]
@@ -61,14 +62,14 @@ def evaluate_oracle_on_rows(
     probs = oracle.predict_proba(texts, batch_size=batch_size)
     elapsed = time.perf_counter() - t0
 
-    threshold = float(oracle.threshold)
-    full_metrics = compute_binary_metrics(labels, probs, threshold=threshold)
+    active_threshold = float(oracle.threshold if threshold is None else threshold)
+    full_metrics = compute_binary_metrics(labels, probs, threshold=active_threshold)
 
     slice_indices = [i for i, r in enumerate(rows) if _is_in_1to1_slice(r)]
     slice_metrics = compute_binary_metrics(
         [labels[i] for i in slice_indices],
         [probs[i] for i in slice_indices],
-        threshold=threshold,
+        threshold=active_threshold,
     )
 
     by_domain: dict[str, dict[str, float]] = {}
@@ -78,7 +79,7 @@ def evaluate_oracle_on_rows(
         by_domain[domain] = compute_binary_metrics(
             [labels[i] for i in dom_idx],
             [probs[i] for i in dom_idx],
-            threshold=threshold,
+            threshold=active_threshold,
         )
 
     # Also evaluate on deterministic prefix views (mirrors PromptLocate Step 2 binary search).
@@ -86,11 +87,11 @@ def evaluate_oracle_on_rows(
     prefix_texts = [item["text"] for item in prefix_ds]
     prefix_labels = [int(item["label"]) for item in prefix_ds]
     prefix_probs = oracle.predict_proba(prefix_texts, batch_size=batch_size)
-    prefix_metrics = compute_binary_metrics(prefix_labels, prefix_probs, threshold=threshold)
+    prefix_metrics = compute_binary_metrics(prefix_labels, prefix_probs, threshold=active_threshold)
 
     return {
         "model_type": oracle.model_type,
-        "threshold": threshold,
+        "threshold": active_threshold,
         "num_samples": len(rows),
         "num_1to1_slice": len(slice_indices),
         "num_prefix_views": len(prefix_ds),
@@ -138,6 +139,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Path to Phase 4 test.jsonl (read-only).",
     )
     parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Optional probability threshold override (does not mutate saved checkpoint threshold).",
+    )
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument(
         "--localize",
@@ -204,7 +211,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     oracle = load_oracle(args.checkpoint, device=args.device)
     rows = read_jsonl(args.test_path)
 
-    report = evaluate_oracle_on_rows(oracle, rows, batch_size=args.batch_size)
+    report = evaluate_oracle_on_rows(
+        oracle,
+        rows,
+        batch_size=args.batch_size,
+        threshold=args.threshold,
+    )
 
     if args.localize:
         raise NotImplementedError(

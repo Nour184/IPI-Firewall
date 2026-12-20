@@ -32,8 +32,8 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/data_preprocessing", "src/models"]
+packages = ["src/data_preprocessing", "src/models", "src/localization"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+pythonpath = [".", "src"]
