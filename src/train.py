@@ -277,6 +277,8 @@ def train_pytorch_oracle(
             "best_val_f1_at_0_5": best_val_f1,
             "tuned_threshold": best_thresh,
             "tuned_val_f1": tuned_metrics["f1"],
+            "tuned_val_precision": tuned_metrics["precision"],
+            "tuned_val_recall": tuned_metrics["recall"],
             "tuned_val_auroc": tuned_metrics["auroc"],
             "tuned_val_fpr": tuned_metrics["fpr"],
             "train_seconds": round(elapsed, 2),
