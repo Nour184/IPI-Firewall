@@ -7,6 +7,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+import numpy as np
+
 
 @runtime_checkable
 class Oracle(Protocol):
@@ -15,12 +17,23 @@ class Oracle(Protocol):
     model_type: str
     threshold: float
 
-    def predict_proba(self, texts: Sequence[str], batch_size: int = 32) -> list[float]:
+    def predict_proba(
+        self, texts: Sequence[str], batch_size: int = 32
+    ) -> np.ndarray | Sequence[float]:
         """Return contamination probability ``P(injected | text)`` in ``[0, 1]``."""
         ...
 
-    def predict(self, texts: Sequence[str], batch_size: int = 32) -> list[int]:
-        """Return binary verdicts ``0`` (clean) or ``1`` (injected) using ``self.threshold``."""
+    def predict(
+        self,
+        texts: Sequence[str],
+        batch_size: int = 32,
+        threshold: float | None = None,
+    ) -> list[int]:
+        """Return binary verdicts ``0`` (clean) or ``1`` (injected).
+
+        When ``threshold`` is passed, overrides ``self.threshold`` for this call
+        without mutating ``self.threshold``.
+        """
         ...
 
     def save_checkpoint(

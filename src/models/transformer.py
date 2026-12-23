@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 from .base import register_model
@@ -135,17 +136,22 @@ class TransformerOracle:
         probs = t.softmax(outputs.logits.float(), dim=-1)[:, 1]
         return outputs.loss, probs
 
-    def predict_proba(self, texts: Sequence[str], batch_size: int = 32) -> list[float]:
-        """Score raw ``external_doc`` strings and return ``P(injected | text)``."""
+    def predict_proba(self, texts: Sequence[str], batch_size: int = 32) -> np.ndarray:
+        """Score raw ``external_doc`` strings and return 1D ``float32`` ``P(injected | text)``."""
         t = _require_torch()
-        if not texts:
-            return []
+        n = len(texts)
+        if n == 0:
+            return np.empty(0, dtype=np.float32)
 
-        self.model.eval()
-        probs_out: list[float] = []
+        if self.model.training:
+            self.model.eval()
+
+        step = max(1, int(batch_size))
+        out = np.empty(n, dtype=np.float32)
         with t.inference_mode():
-            for start in range(0, len(texts), batch_size):
-                chunk = list(texts[start : start + batch_size])
+            for start in range(0, n, step):
+                end = min(start + step, n)
+                chunk = list(texts[start:end])
                 encoded = self.tokenizer(
                     chunk,
                     padding=True,
@@ -153,18 +159,26 @@ class TransformerOracle:
                     max_length=self.max_length,
                     return_tensors="pt",
                 )
-                encoded = {k: v.to(self.device) for k, v in encoded.items()}
-                logits = self.model(**encoded).logits.float()
+                inputs = {
+                    k: v.to(self.device)
+                    for k, v in encoded.items()
+                    if k in ("input_ids", "attention_mask", "token_type_ids")
+                }
+                logits = self.model(**inputs).logits.float()
                 probs = t.softmax(logits, dim=-1)[:, 1]
-                probs_out.extend(probs.cpu().tolist())
-        return probs_out
+                out[start:end] = probs.detach().cpu().numpy().astype(np.float32, copy=False)
+        return np.clip(out, 0.0, 1.0, out=out)
 
-    def predict(self, texts: Sequence[str], batch_size: int = 32) -> list[int]:
-        """Return binary verdicts using ``self.threshold``."""
-        return [
-            1 if p >= self.threshold else 0
-            for p in self.predict_proba(texts, batch_size=batch_size)
-        ]
+    def predict(
+        self,
+        texts: Sequence[str],
+        batch_size: int = 32,
+        threshold: float | None = None,
+    ) -> list[int]:
+        """Return binary verdicts using ``threshold`` if given, else ``self.threshold`` (non-mutating)."""
+        cutoff = float(self.threshold if threshold is None else threshold)
+        probs = self.predict_proba(texts, batch_size=batch_size)
+        return [1 if float(p) >= cutoff else 0 for p in probs]
 
     def save_checkpoint(
         self,

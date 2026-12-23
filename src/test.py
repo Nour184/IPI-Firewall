@@ -52,6 +52,7 @@ def evaluate_oracle_on_rows(
     rows: Sequence[Mapping[str, Any]],
     *,
     batch_size: int = 32,
+    threshold: float | None = None,
 ) -> dict[str, Any]:
     """Run Stage 1 oracle binary evaluation on raw ``test.jsonl`` rows."""
     texts = [str(r["external_doc"]) for r in rows]
@@ -61,14 +62,14 @@ def evaluate_oracle_on_rows(
     probs = oracle.predict_proba(texts, batch_size=batch_size)
     elapsed = time.perf_counter() - t0
 
-    threshold = float(oracle.threshold)
-    full_metrics = compute_binary_metrics(labels, probs, threshold=threshold)
+    active_threshold = float(oracle.threshold if threshold is None else threshold)
+    full_metrics = compute_binary_metrics(labels, probs, threshold=active_threshold)
 
     slice_indices = [i for i, r in enumerate(rows) if _is_in_1to1_slice(r)]
     slice_metrics = compute_binary_metrics(
         [labels[i] for i in slice_indices],
         [probs[i] for i in slice_indices],
-        threshold=threshold,
+        threshold=active_threshold,
     )
 
     by_domain: dict[str, dict[str, float]] = {}
@@ -78,7 +79,7 @@ def evaluate_oracle_on_rows(
         by_domain[domain] = compute_binary_metrics(
             [labels[i] for i in dom_idx],
             [probs[i] for i in dom_idx],
-            threshold=threshold,
+            threshold=active_threshold,
         )
 
     # Also evaluate on deterministic prefix views (mirrors PromptLocate Step 2 binary search).
@@ -86,11 +87,11 @@ def evaluate_oracle_on_rows(
     prefix_texts = [item["text"] for item in prefix_ds]
     prefix_labels = [int(item["label"]) for item in prefix_ds]
     prefix_probs = oracle.predict_proba(prefix_texts, batch_size=batch_size)
-    prefix_metrics = compute_binary_metrics(prefix_labels, prefix_probs, threshold=threshold)
+    prefix_metrics = compute_binary_metrics(prefix_labels, prefix_probs, threshold=active_threshold)
 
     return {
         "model_type": oracle.model_type,
-        "threshold": threshold,
+        "threshold": active_threshold,
         "num_samples": len(rows),
         "num_1to1_slice": len(slice_indices),
         "num_prefix_views": len(prefix_ds),
@@ -138,11 +139,41 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Path to Phase 4 test.jsonl (read-only).",
     )
     parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Optional probability threshold override (does not mutate saved checkpoint threshold).",
+    )
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument(
         "--localize",
         action="store_true",
-        help="Run Stage 2 end-to-end PromptLocate localization metrics (requires PromptLocate module).",
+        help="Run Stage 2 end-to-end PromptLocate localization metrics (Step I + Step II).",
+    )
+    parser.add_argument(
+        "--tau",
+        type=float,
+        default=0.10,
+        help="Step I cosine sub-splitting threshold tau (<= -1.0 disables cosine sub-splitting).",
+    )
+    parser.add_argument(
+        "--min-words",
+        type=int,
+        default=3,
+        help="Step I within-span min_words fragmentation guard.",
+    )
+    parser.add_argument(
+        "--max-rounds",
+        type=int,
+        default=16,
+        help="Step II iterative group binary search max_rounds safety cap.",
+    )
+    parser.add_argument(
+        "--embed-cache",
+        type=Path,
+        default=Path("artifacts/modernbert_embed_matrix.pt"),
+        help="Cached static ModernBERT embedding matrix (.pt) for Step I segmentation.",
     )
     parser.add_argument(
         "--output-json",
@@ -185,6 +216,25 @@ def _log_report_to_wandb(checkpoint_dir: Path, report: Mapping[str, Any]) -> boo
         flat[f"test/domain_{domain}_f1"] = dom_metrics["f1"]
         flat[f"test/domain_{domain}_auroc"] = dom_metrics["auroc"]
 
+    loc = report.get("localization")
+    if isinstance(loc, Mapping):
+        for key_prefix, section in (("test/loc", "overall"), ("test/loc_pois", "poisoned_only")):
+            sec = loc.get(section, {})
+            for m in ("char_iou", "char_precision", "char_recall", "char_f1", "word_f1", "rouge_l"):
+                if m in sec:
+                    flat[f"{key_prefix}_{m}"] = sec[m]
+        for scalar in (
+            "mean_oracle_calls",
+            "mean_oracle_calls_poisoned",
+            "mean_oracle_calls_clean",
+            "mean_rounds_poisoned",
+            "clean_untouched_rate",
+            "post_sanitization_clean_rate",
+            "max_rounds_hit_rate",
+        ):
+            if scalar in loc:
+                flat[f"test/loc_{scalar}"] = loc[scalar]
+
     run = _wandb.init(
         id=wb["id"],
         project=wb.get("project"),
@@ -204,12 +254,40 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     oracle = load_oracle(args.checkpoint, device=args.device)
     rows = read_jsonl(args.test_path)
 
-    report = evaluate_oracle_on_rows(oracle, rows, batch_size=args.batch_size)
+    report = evaluate_oracle_on_rows(
+        oracle,
+        rows,
+        batch_size=args.batch_size,
+        threshold=args.threshold,
+    )
 
     if args.localize:
-        raise NotImplementedError(
-            "Stage 2 (--localize) will hook into PromptLocate Step 1 (semantic segmentation) "
-            "+ Step 2 (prefix binary search) once the PromptLocate module is added."
+        from localization import (
+            LocalizationConfig,
+            PromptLocator,
+            SemanticSegmenter,
+            evaluate_localization,
+        )
+
+        segmenter = SemanticSegmenter(
+            tau=args.tau,
+            min_words=args.min_words,
+            cache_path=args.embed_cache,
+        )
+        locator = PromptLocator(
+            oracle,
+            segmenter,
+            config=LocalizationConfig(
+                threshold=args.threshold,
+                max_rounds=args.max_rounds,
+            ),
+        )
+        report["localization"] = evaluate_localization(
+            locator,
+            rows,
+            threshold=args.threshold,
+            max_rounds=args.max_rounds,
+            stage1_batch_size=args.batch_size,
         )
 
     out_path = args.output_json or (args.checkpoint / "test_report.json")
@@ -222,20 +300,38 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     full = report["full_test"]
     s11 = report["test_1to1_slice"]
     pfx = report["prefix_test"]
-    print(
+    summary_lines = [
         f"[{report['model_type']}] threshold={report['threshold']:.2f} "
-        f"({report['ms_per_sample']:.2f} ms/sample)\n"
+        f"({report['ms_per_sample']:.2f} ms/sample)",
         f"  Full test (n={report['num_samples']}): "
         f"F1={full['f1']:.4f} P={full['precision']:.4f} R={full['recall']:.4f} "
-        f"FPR={full['fpr']:.4f} AUROC={full['auroc']:.4f}\n"
+        f"FPR={full['fpr']:.4f} AUROC={full['auroc']:.4f}",
         f"  1:1 slice (n={report['num_1to1_slice']}): "
         f"F1={s11['f1']:.4f} P={s11['precision']:.4f} R={s11['recall']:.4f} "
-        f"FPR={s11['fpr']:.4f} AUROC={s11['auroc']:.4f}\n"
+        f"FPR={s11['fpr']:.4f} AUROC={s11['auroc']:.4f}",
         f"  Prefixes  (n={report['num_prefix_views']}): "
         f"F1={pfx['f1']:.4f} P={pfx['precision']:.4f} R={pfx['recall']:.4f} "
-        f"FPR={pfx['fpr']:.4f} AUROC={pfx['auroc']:.4f}\n"
-        f"  Report saved -> {out_path}"
-    )
+        f"FPR={pfx['fpr']:.4f} AUROC={pfx['auroc']:.4f}",
+    ]
+    if "localization" in report:
+        loc = report["localization"]
+        ov = loc["overall"]
+        po = loc["poisoned_only"]
+        summary_lines.extend(
+            [
+                f"  Stage 2 Localization (tau={loc['tau']}, max_rounds={loc['max_rounds']}, "
+                f"calls/doc={loc['mean_oracle_calls']:.2f}):",
+                f"    Overall  (n={loc['num_samples']}): "
+                f"CharIoU={ov['char_iou']:.4f} CharF1={ov['char_f1']:.4f} "
+                f"WordF1={ov['word_f1']:.4f} ROUGE-L={ov['rouge_l']:.4f}",
+                f"    Poisoned (n={loc['num_poisoned']}): "
+                f"CharIoU={po['char_iou']:.4f} CharF1={po['char_f1']:.4f} "
+                f"WordF1={po['word_f1']:.4f} ROUGE-L={po['rouge_l']:.4f} "
+                f"SanitizedClean={loc['post_sanitization_clean_rate']:.2%}",
+            ]
+        )
+    summary_lines.append(f"  Report saved -> {out_path}")
+    print("\n".join(summary_lines))
     return report
 
 
