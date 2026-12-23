@@ -43,6 +43,8 @@ class TrainConfig:
     dropout: float = 0.2
     glove_path: str | None = None
     vocab_max_size: int = 20000
+    hmm_smoothing: float = 1.0
+    hmm_min_token_freq: int = 2
 
     # Optimization (shared PyTorch trainer)
     epochs: int = 3

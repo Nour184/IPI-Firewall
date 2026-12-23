@@ -1,0 +1,35 @@
+# Supervised 3-state BIO HMM oracle config (CPU-only, closed-form MLE)
+# Supports both PromptLocate Step II (Forward sequence probability) and direct Viterbi (--viterbi).
+
+run_name: hmm_base
+model_type: hmm
+seed: 42
+
+# Read-only Phase 4 JSONL splits
+train_path: dataset/processed/train.jsonl
+val_path: dataset/processed/val.jsonl
+test_path: dataset/processed/test.jsonl
+output_dir: checkpoints/hmm_base
+
+# Deterministic prefix augmentation (used on val for threshold tuning to match all 5 oracles)
+use_prefix_augmentation: true
+min_injection_overlap: 0.50
+min_prefix_chars: 16
+snap_to_word_boundary: true
+include_isolated: true
+benign_prefixes: 1
+
+# HMM hyperparameters
+vocab_max_size: 20000
+hmm_smoothing: 1.0
+hmm_min_token_freq: 2
+
+# Experiment tracking (disable with --no-wandb for local runs)
+use_wandb: true
+upload_checkpoint_to_wandb: true
+wandb_entity: ipi-firewall
+wandb_project: ipi-firewall
+wandb_tags:
+  - hmm
+  - bio
+  - oracle

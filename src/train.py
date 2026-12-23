@@ -27,6 +27,7 @@ from data_preprocessing import (
     OracleDataset,
     OraclePrefixTransform,
 )
+from data_preprocessing.io import read_jsonl
 from models import (
     ExperimentLogger,
     TrainConfig,
@@ -292,6 +293,88 @@ def train_pytorch_oracle(
     return best_dir
 
 
+def train_hmm_oracle(
+    oracle: Any,
+    val_ds: OracleDataset,
+    cfg: TrainConfig,
+    logger: ExperimentLogger,
+) -> Path:
+    """Closed-form supervised BIO HMM trainer using raw ``train.jsonl`` ``char_spans``."""
+    output_dir = Path(cfg.output_dir)
+    best_dir = output_dir / "best"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    t_start = time.perf_counter()
+    train_rows = read_jsonl(Path(cfg.train_path))
+    fit_stats = oracle.fit(train_rows)
+
+    val_texts = [item["text"] for item in val_ds]
+    val_labels = [int(item["label"]) for item in val_ds]
+    val_probs = oracle.predict_proba(val_texts)
+    val_metrics_05 = compute_binary_metrics(val_labels, val_probs, threshold=0.5)
+
+    logger.log(
+        {
+            "epoch": 1,
+            "val/f1": val_metrics_05["f1"],
+            "val/precision": val_metrics_05["precision"],
+            "val/recall": val_metrics_05["recall"],
+            "val/fpr": val_metrics_05["fpr"],
+            "val/auroc": val_metrics_05["auroc"],
+        },
+        step=1,
+    )
+
+    best_thresh, tuned_metrics = tune_threshold(val_labels, val_probs)
+    oracle.threshold = best_thresh
+    oracle.save_checkpoint(
+        best_dir,
+        metadata={
+            "threshold": best_thresh,
+            "val_f1_at_0_5": val_metrics_05["f1"],
+            "val_metrics_tuned": tuned_metrics,
+            "fit_stats": fit_stats,
+            "train_config": cfg.to_dict(),
+            "wandb": logger.wandb_meta,
+        },
+    )
+
+    if cfg.upload_checkpoint_to_wandb:
+        logger.log_artifact(
+            best_dir,
+            name=f"{cfg.run_name}-best",
+            artifact_type="model",
+            metadata={
+                "model_type": cfg.model_type,
+                "tuned_threshold": best_thresh,
+                "tuned_val_f1": tuned_metrics["f1"],
+                "tuned_val_auroc": tuned_metrics["auroc"],
+            },
+        )
+
+    elapsed = time.perf_counter() - t_start
+    logger.log_summary(
+        {
+            "best_val_f1_at_0_5": val_metrics_05["f1"],
+            "tuned_threshold": best_thresh,
+            "tuned_val_f1": tuned_metrics["f1"],
+            "tuned_val_precision": tuned_metrics["precision"],
+            "tuned_val_recall": tuned_metrics["recall"],
+            "tuned_val_auroc": tuned_metrics["auroc"],
+            "tuned_val_fpr": tuned_metrics["fpr"],
+            "vocab_size": fit_stats["vocab_size"],
+            "train_seconds": round(elapsed, 2),
+            "checkpoint_dir": str(best_dir),
+        }
+    )
+    print(
+        f"HMM fit complete in {elapsed:.2f}s | vocab={fit_stats['vocab_size']} "
+        f"| best_ckpt={best_dir} | val_f1@0.50={val_metrics_05['f1']:.4f} "
+        f"| tuned_threshold={best_thresh:.2f} val_f1={tuned_metrics['f1']:.4f}"
+    )
+    return best_dir
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train an IPI binary oracle.")
     parser.add_argument("--config", type=Path, required=True, help="Path to YAML/JSON config.")
@@ -359,6 +442,9 @@ def main(argv: Sequence[str] | None = None) -> Path:
     model_cls = get_model_class(cfg.model_type)
     logger = ExperimentLogger(cfg, Path(cfg.output_dir))
     try:
+        if cfg.model_type.strip().lower() == "hmm":
+            oracle = model_cls.from_config(cfg, device=args.device)
+            return train_hmm_oracle(oracle, val_ds, cfg, logger)
         if args.resume_from is not None:
             print(f"Resuming weights from checkpoint -> {args.resume_from}")
             oracle = load_oracle(args.resume_from, device=args.device)

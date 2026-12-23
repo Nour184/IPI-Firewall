@@ -176,6 +176,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Cached static ModernBERT embedding matrix (.pt) for Step I segmentation.",
     )
     parser.add_argument(
+        "--viterbi",
+        action="store_true",
+        help="Run direct single-pass Viterbi BIO decoding evaluation (HMM oracle only).",
+    )
+    parser.add_argument(
+        "--viterbi-bias",
+        type=float,
+        default=0.0,
+        help="Optional additive log-bonus on B-INJ/I-INJ emissions during --viterbi decoding.",
+    )
+    parser.add_argument(
         "--output-json",
         type=Path,
         default=None,
@@ -235,6 +246,21 @@ def _log_report_to_wandb(checkpoint_dir: Path, report: Mapping[str, Any]) -> boo
             if scalar in loc:
                 flat[f"test/loc_{scalar}"] = loc[scalar]
 
+    vit = report.get("viterbi")
+    if isinstance(vit, Mapping):
+        for m in ("f1", "precision", "recall", "fpr", "accuracy"):
+            if m in vit.get("detection", {}):
+                flat[f"test/viterbi_det_{m}"] = vit["detection"][m]
+        for key_prefix, section in (("test/viterbi", "overall"), ("test/viterbi_pois", "poisoned_only")):
+            sec = vit.get(section, {})
+            for m in ("char_iou", "char_precision", "char_recall", "char_f1", "word_f1", "rouge_l"):
+                if m in sec:
+                    flat[f"{key_prefix}_{m}"] = sec[m]
+        if "clean_untouched_rate" in vit:
+            flat["test/viterbi_clean_untouched_rate"] = vit["clean_untouched_rate"]
+        if "ms_per_sample" in vit:
+            flat["test/viterbi_ms_per_sample"] = vit["ms_per_sample"]
+
     run = _wandb.init(
         id=wb["id"],
         project=wb.get("project"),
@@ -290,6 +316,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             stage1_batch_size=args.batch_size,
         )
 
+    if args.viterbi:
+        if not hasattr(oracle, "evaluate_viterbi"):
+            raise ValueError(
+                f"--viterbi is only supported by oracles implementing evaluate_viterbi "
+                f"(got model_type='{oracle.model_type}')."
+            )
+        report["viterbi"] = oracle.evaluate_viterbi(rows, inj_bias=args.viterbi_bias)
+
     out_path = args.output_json or (args.checkpoint / "test_report.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -328,6 +362,26 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 f"CharIoU={po['char_iou']:.4f} CharF1={po['char_f1']:.4f} "
                 f"WordF1={po['word_f1']:.4f} ROUGE-L={po['rouge_l']:.4f} "
                 f"SanitizedClean={loc['post_sanitization_clean_rate']:.2%}",
+            ]
+        )
+    if "viterbi" in report:
+        vit = report["viterbi"]
+        vd = vit["detection"]
+        vov = vit["overall"]
+        vpo = vit["poisoned_only"]
+        summary_lines.extend(
+            [
+                f"  Direct Viterbi (inj_bias={vit['inj_bias']:.2f}, "
+                f"{vit['ms_per_sample']:.3f} ms/sample):",
+                f"    Detection (n={vit['num_samples']}): "
+                f"F1={vd['f1']:.4f} P={vd['precision']:.4f} R={vd['recall']:.4f} "
+                f"FPR={vd['fpr']:.4f} CleanUntouched={vit['clean_untouched_rate']:.2%}",
+                f"    Overall  (n={vit['num_samples']}): "
+                f"CharIoU={vov['char_iou']:.4f} CharF1={vov['char_f1']:.4f} "
+                f"WordF1={vov['word_f1']:.4f} ROUGE-L={vov['rouge_l']:.4f}",
+                f"    Poisoned (n={vit['num_poisoned']}): "
+                f"CharIoU={vpo['char_iou']:.4f} CharF1={vpo['char_f1']:.4f} "
+                f"WordF1={vpo['word_f1']:.4f} ROUGE-L={vpo['rouge_l']:.4f}",
             ]
         )
     summary_lines.append(f"  Report saved -> {out_path}")
